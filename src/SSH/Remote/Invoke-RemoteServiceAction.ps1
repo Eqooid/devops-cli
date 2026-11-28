@@ -11,7 +11,9 @@ function Invoke-RemoteServiceAction {
 
         [Parameter(Mandatory = $true)]
         [ValidateSet("Start", "Stop", "Restart")]
-        [string]$Action
+        [string]$Action,
+
+        [switch]$PrepareAuthentication
     )
 
     $service = $ServiceName.Trim()
@@ -38,6 +40,8 @@ function Invoke-RemoteServiceAction {
     if ($HostAlias -notmatch '\A[a-zA-Z0-9][a-zA-Z0-9_.-]*\z') {
         throw "Invalid SSH alias."
     }
+
+    if ($PrepareAuthentication) { Initialize-SSHAuthentication -HostAlias $HostAlias }
 
     # The Bash script runs inside an interactive SSH terminal.
     $linuxScript = @'

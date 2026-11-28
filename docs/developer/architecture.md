@@ -9,7 +9,7 @@ the launcher's directory, preserves its process exit code, and pauses. It does
 not select PowerShell 7, change execution policy, or interpret menu actions.
 
 `devops.ps1` sets `ErrorActionPreference` to `Stop`, builds paths using
-`PSScriptRoot`, verifies fourteen named feature scripts and two UI scripts exist, and dot-sources them
+`PSScriptRoot`, verifies the explicitly named feature and UI scripts exist, and dot-sources them
 at script scope. Direct invocation starts `Start-DevOpsCLI`, or dispatches
 `ssh setup` to `Start-SSHQuickSetup`. Dot-sourcing loads definitions without
 starting either workflow. See [Quick Setup](ssh-quick-setup.md) for its contract.
@@ -45,6 +45,14 @@ flowchart TD
 ```
 
 ## Menu and data flow
+
+T15b adds main menu 7 and `src/SSH/Agent`. SSH menu calls opt in with
+`-PrepareAuthentication`; collectors forward that switch to the executor.
+`Initialize-SSHAuthentication` shares config resolution, live agent checks,
+consented setup and fingerprint-based identity loading. Existing programmatic
+calls remain noninteractive. Quick Setup prepares only at final verification,
+after bootstrap. TCP tests and local-only actions are excluded. See the
+[T15b design and audit](../T15b-SSH-AGENT-MANAGEMENT.md#central-authentication-design).
 
 Each menu uses a `while ($true)` loop and `switch` on the number returned by `Show-Menu`. Submenu
 `0` returns; main `0` returns from `Start-DevOpsCLI`. `Show-Menu` clears

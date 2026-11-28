@@ -15,6 +15,9 @@ Start with [SSH Quick Setup](ssh-quick-setup.md) for the guided one-command work
 5. [SSH key management](ssh-key-management.md): generate, validate, and install keys.
 6. [Troubleshooting](troubleshooting.md): common errors and safe checks.
 
+[SSH Agent Management](ssh-agent-management.md) covers optional setup, identity
+loading, persistence, security and standard SSH fallback (main menu **7**).
+
 For T14, choose main menu **5** and follow
 [Remote System Information](getting-started.md#remote-system-information-t14).
 

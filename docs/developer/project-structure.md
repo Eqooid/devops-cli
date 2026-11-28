@@ -18,6 +18,9 @@ devops-cli/
       Input.ps1
       Validation.ps1
     SSH/
+      Agent/
+        SSHAgent.ps1
+        Show-SSHAgentMenu.ps1
       Setup/
         Start-SSHQuickSetup.ps1
       Config/
@@ -29,6 +32,9 @@ devops-cli/
         Invoke-SSHCommand.ps1
         Get-RemoteSystemInfo.ps1
         Show-RemoteSystemInfo.ps1
+        Get-RemoteService.ps1
+        Get-RemoteServiceStatus.ps1
+        Invoke-RemoteServiceAction.ps1
       Connection/
         Test-SSHConnection.ps1
         Connect-SSH.ps1
@@ -46,6 +52,9 @@ devops-cli/
       Structure.Tests.ps1
     SSH/
       SSH.Tests.ps1
+      Agent/
+        SSHAgent.Tests.ps1
+        SSHAuthentication.Integration.Tests.ps1
       RemoteInstall.Tests.ps1
       Remote/
         Test-SSHCommand.ps1.ps1
@@ -71,6 +80,7 @@ devops-cli/
 | Path | Responsibility |
 | --- | --- |
 | `devops.ps1` | Explicit function loading, menu dispatch, prompts, action error wrapper |
+| `src/SSH/Agent` | Windows agent status, approved service lifecycle, identities, shared preparation and management menu |
 | `src/UI/Show-Menu.ps1` | Console rendering and pure keyboard selection mapping |
 | `src/UI/Write-DevOpsUI.ps1` | Section headers, colored feedback, configuration display |
 | `src/SSH/Setup/Start-SSHQuickSetup.ps1` | Shared confirmed setup workflow and constrained key verification |

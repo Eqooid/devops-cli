@@ -18,7 +18,9 @@ function Install-SSHPublicKey {
         [string]$PublicKeyPath,
 
         # Override inherited noninteractive/trust settings only when explicitly requested.
-        [switch]$InteractiveAuthentication
+        [switch]$InteractiveAuthentication,
+
+        [switch]$PrepareAuthentication
     )
 
     # Refuse an accidentally selected private key before reading any contents.
@@ -128,6 +130,7 @@ fi
         if ($InteractiveAuthentication) {
             $authenticationOptions = @('-o', 'BatchMode=no', '-o', 'StrictHostKeyChecking=ask', '-o', 'ConnectTimeout=10')
         }
+        if ($PrepareAuthentication) { Initialize-SSHAuthentication -HostAlias $Alias }
         $output = @(& $ssh.Source @authenticationOptions -T $Alias $remoteCommand 2> $diagnosticPath)
         $exitCode = $LASTEXITCODE
         $ErrorActionPreference = $savedErrorActionPreference

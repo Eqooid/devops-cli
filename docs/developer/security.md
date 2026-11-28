@@ -101,6 +101,15 @@ execution in `finally`. Captured output may contain sensitive remote data, and
 
 ## Validation boundaries
 
+T15b's optional agent preparation requires explicit approval before service setup
+or loading a proposed identity. A disabled service uses Manual startup. UAC
+elevates fixed local service commands only; it receives no private key path or
+passphrase. OpenSSH retains passphrase input through the terminal. Identity
+matching uses SHA256 fingerprints, and removals target only one selected key.
+No forwarding, trust, SSH config, sudo policy or permanent automatic startup
+change is introduced. Available identities may persist and can be used by
+authorized local processes. See [agent security and limits](../T15b-SSH-AGENT-MANAGEMENT.md#security-and-limits).
+
 Current functions do not share a single validator: alias patterns and path checks
 differ, and the TCP test has no alias pattern attribute. Use a simple alias
 starting with a letter/digit across workflows. Do not reuse the unused Common

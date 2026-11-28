@@ -2,7 +2,9 @@ function Get-RemoteService {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$HostAlias
+        [string]$HostAlias,
+
+        [switch]$PrepareAuthentication
     )
 
     # Build a read-only Linux script.
@@ -44,6 +46,7 @@ systemctl list-units \
     $remoteCommand = "printf '%s' '$encodedScript' | base64 -d | bash"
 
     $result = Invoke-SSHCommand `
+        -PrepareAuthentication:$PrepareAuthentication `
         -HostAlias $HostAlias `
         -Command $remoteCommand
 

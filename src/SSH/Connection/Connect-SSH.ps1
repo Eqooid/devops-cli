@@ -12,7 +12,9 @@ function Connect-SSH {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$Alias
+        [string]$Alias,
+
+        [switch]$PrepareAuthentication
     )
 
     # STEP 1: Validate the alias.
@@ -31,6 +33,8 @@ function Connect-SSH {
     if ($LASTEXITCODE -ne 0) {
         throw "Invalid SSH configuration for '$Alias': $configOutput"
     }
+
+    if ($PrepareAuthentication) { Initialize-SSHAuthentication -HostAlias $Alias }
 
     # STEP 4: Open the interactive SSH session.
     Write-Host "Connecting to '$Alias'..."

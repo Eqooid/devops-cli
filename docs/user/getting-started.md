@@ -16,6 +16,8 @@ The main menu displays:
 3. SSH Connection
 4. SSH Key Management
 5. Remote System Information
+6. Remote Service Management
+7. SSH Agent Management
 0. Exit
 
 Up/Down Navigate   Enter Select   1-9 Quick select   Esc/0 Exit
@@ -79,6 +81,12 @@ and verified login, follow the authorized-server
 | SSH Configuration | 1 List SSH configurations; 2 Create SSH configuration; 3 Update SSH configuration; 4 Delete SSH configuration; 0 Back |
 | SSH Connection | 1 Test SSH connection; 2 Connect to SSH server; 0 Back |
 | SSH Key Management | 1 List SSH keys; 2 Generate ED25519 SSH key; 3 Validate SSH key pair; 4 Install public key on Ubuntu; 0 Back |
+| Remote Service Management | 1 List Services; 2 Check Service Status; 3 Start Service; 4 Stop Service; 5 Restart Service; 0 Back |
+| SSH Agent Management | 1 Quick SSH Agent Setup; 2 Check Agent Status; 3 Start SSH Agent; 4 Stop SSH Agent; 5 List Loaded Identities; 6 Add SSH Identity; 7 Remove SSH Identity; 0 Back |
+
+SSH-dependent menu actions share optional [authentication preparation](ssh-agent-management.md).
+Declining setup/loading preserves normal SSH authentication. Local-only actions
+and the TCP reachability test do not offer agent setup.
 
 Use **0** in a submenu to return to the main menu. Use **0** there to exit with
 **Goodbye!**. These choices do not delete or undo saved work. During an SSH

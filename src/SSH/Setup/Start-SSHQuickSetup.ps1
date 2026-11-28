@@ -205,9 +205,10 @@ function Start-SSHQuickSetup {
                             if (-not $installed.Success) { throw 'Public key installation did not succeed.' }
                         }
                         'Key authentication verification' {
-                            Write-Host 'Verifying only the selected key. Encrypted keys must already be available in ssh-agent; use ssh-add <IdentityFile> then retry if needed.'
+                            Initialize-SSHAuthentication -HostAlias $aliasName
+                            Write-Host 'Verifying only the selected key. OpenSSH may request its passphrase; SSH Agent is optional.'
                             # Ignore configured extra identities/authentication methods so another key cannot prove success.
-                            Invoke-SSHQuickSetupClient -Arguments @('-F', 'NUL', '-T', '-i', $identityFile, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes', '-o', 'PreferredAuthentications=publickey', '-o', 'PasswordAuthentication=no', '-o', 'KbdInteractiveAuthentication=no', '-o', 'StrictHostKeyChecking=ask', '-o', 'ConnectTimeout=10', '-p', [string]$port, '-l', $username, $hostName, 'true')
+                            Invoke-SSHQuickSetupClient -Arguments @('-F', 'NUL', '-T', '-i', $identityFile, '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=no', '-o', 'PreferredAuthentications=publickey', '-o', 'PasswordAuthentication=no', '-o', 'KbdInteractiveAuthentication=no', '-o', 'StrictHostKeyChecking=ask', '-o', 'ConnectTimeout=10', '-p', [string]$port, '-l', $username, $hostName, 'true')
                         }
                     }
                     $completed.Add($step)

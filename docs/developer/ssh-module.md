@@ -1,5 +1,28 @@
 # SSH function reference
 
+T15b adds the cohesive [agent functions](../../src/SSH/Agent/SSHAgent.ps1):
+
+| Function | Contract |
+| --- | --- |
+| Get-SSHAgentStatus | Read-only structured service, executable, communication and SHA256 identity status |
+| Start-SSHAgentSetup [-Automatic] | Interactive approved setup; returns verified status; automatic offers suppressed once per session |
+| Stop-SSHAgent | Warns about shared use, confirms, stops through narrow service control and returns status |
+| Resolve-SSHAgentTarget -HostAlias | Effective ssh -G identities, missing paths, IdentitiesOnly, public-key and agent-override flags |
+| Get-SSHAgentIdentity | Current loaded identity fingerprint/description objects |
+| Test-SSHAgentIdentity -Path | Boolean live fingerprint membership |
+| Add-SSHAgentIdentity -Path | Load one explicit private file through terminal ssh-add; Boolean post-load verification |
+| Remove-SSHAgentIdentity -Path | Confirm and remove the fingerprint-selected file identity; Boolean post-removal verification |
+| Initialize-SSHAuthentication -HostAlias [-Explicit] | Shared interactive preparation; host messages only; failure permits normal SSH |
+
+Load `. ./devops.ps1` to make the shared functions available. Connect-SSH,
+Invoke-SSHCommand, Install-SSHPublicKey, Invoke-RemoteServiceAction,
+Get-RemoteSystemInfo, Show-RemoteSystemInfo, Get-RemoteService and
+Get-RemoteServiceStatus now accept `-PrepareAuthentication`. It defaults off for
+programmatic compatibility; menus enable it. Batch remote commands never offer
+preparation. Original output contracts and native SSH execution remain unchanged.
+Only Start/Stop are service lifecycle operations; identity operations stay under
+the current account. See the [design, limits and tests](../T15b-SSH-AGENT-MANAGEMENT.md).
+
 [Developer guide](README.md)
 
 These are dot-sourced functions, not exports from an installed module. Each

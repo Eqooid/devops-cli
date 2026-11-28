@@ -2,7 +2,9 @@ function Get-RemoteSystemInfo {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$HostAlias
+        [string]$HostAlias,
+
+        [switch]$PrepareAuthentication
     )
 
     # Build the Linux script.
@@ -51,6 +53,7 @@ printf 'UPTIME=%s\n' "$(uptime -p)"
     $remoteCommand = "printf '%s' '$encodedScript' | base64 -d | bash"
 
     $result = Invoke-SSHCommand `
+        -PrepareAuthentication:$PrepareAuthentication `
         -HostAlias $HostAlias `
         -Command $remoteCommand
 

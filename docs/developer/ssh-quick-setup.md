@@ -34,7 +34,8 @@ Execution order:
    and inspect `Success`. The optional switch overrides inherited BatchMode and
    host-trust settings for interactive setup; existing installer calls retain
    their behavior. Duplicate detection stays in the installer.
-8. Verify only the selected key with a separate native invocation; report success
+8. Offer shared agent preparation only after installation, then verify only the
+   selected key with a separate native invocation; report success
    only after exit 0. Record each completed step.
 
 `Read-SSHQuickSetupValue` repeats a validation scriptblock until valid input or
@@ -52,11 +53,13 @@ shell commands from user input. The remote connection test is the literal `true`
 
 Initial login and installation force `StrictHostKeyChecking=ask`,
 `BatchMode=no`, and `ConnectTimeout=10`. Verification uses Windows' `NUL` config
-with explicit host/user/port/key, `IdentitiesOnly=yes`, `BatchMode=yes`, and
+with explicit host/user/port/key, `IdentitiesOnly=yes`, `BatchMode=no`, and
 public-key-only authentication. Ignoring extra configured identities prevents
 success through the wrong key. Host verification is retained. Encrypted keys
-need an available agent for unattended verification; password success cannot
-substitute. Proxies/bastions and custom config-dependent verification are outside
+can use the optional agent or native passphrase input; password success cannot
+substitute. Session-level agent/loading offers are centralized, while the
+wizard's existing explicitly requested step retries remain unchanged.
+Proxies/bastions and custom config-dependent verification are outside
 this direct Windows-to-Ubuntu workflow.
 
 The simple config CRUD/parser functions cannot safely manage Include, Match,

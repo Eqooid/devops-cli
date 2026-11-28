@@ -2,7 +2,9 @@ function Show-RemoteSystemInfo {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
-        [string]$HostAlias
+        [string]$HostAlias,
+
+        [switch]$PrepareAuthentication
     )
 
     Write-Host ""
@@ -15,7 +17,7 @@ function Show-RemoteSystemInfo {
         Write-Host ""
 
         # Retrieve all information using one SSH connection.
-        $info = Get-RemoteSystemInfo -HostAlias $HostAlias
+        $info = Get-RemoteSystemInfo -HostAlias $HostAlias -PrepareAuthentication:$PrepareAuthentication
 
         # Display operating system information.
         Write-Host "SYSTEM" -ForegroundColor Cyan

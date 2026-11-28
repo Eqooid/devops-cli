@@ -11,7 +11,9 @@ function Invoke-SSHCommand {
         [ValidateRange(1, 3600)]
         [int]$TimeoutSeconds = 30,
 
-        [switch]$BatchMode
+        [switch]$BatchMode,
+
+        [switch]$PrepareAuthentication
     )
 
     # Validate the SSH host alias.
@@ -33,6 +35,8 @@ function Invoke-SSHCommand {
     if (-not $sshExecutable) {
         throw "OpenSSH client was not found."
     }
+
+    if ($PrepareAuthentication -and -not $BatchMode) { Initialize-SSHAuthentication -HostAlias $HostAlias }
 
     # Create temporary files for command output.
     $outputFile = [System.IO.Path]::GetTempFileName()

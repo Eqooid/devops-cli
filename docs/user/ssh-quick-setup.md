@@ -39,18 +39,14 @@ password prompt or credential storage is used. On first contact, compare the
 server fingerprint with one supplied through a trusted channel before accepting.
 A changed fingerprint must be investigated; do not bypass host checking.
 
-Final verification uses the explicit key, `IdentitiesOnly=yes`, `BatchMode=yes`,
+Final verification uses the explicit key, `IdentitiesOnly=yes`, `BatchMode=no`,
 public-key authentication only, and a ten-second connection timeout. It ignores
 SSH config during this direct check so another configured identity cannot prove
-success. Password login alone never produces a verified result. For an encrypted
-key, load it into an available Windows OpenSSH agent from another terminal:
-
-```powershell
-ssh-add "$HOME/.ssh/devops_ubuntu"
-```
-
-Then answer `yes` to retry verification. The wizard does not configure the agent
-service. Initial connection and installation may each prompt for authentication.
+success. Password login alone never produces a verified result. After public-key
+installation, the wizard offers optional [SSH Agent preparation](ssh-agent-management.md)
+and loading of the selected identity. Declining or failing setup preserves native
+passphrase input during verification. Initial connection and installation are
+bootstrap operations and may each prompt; they do not offer agent setup.
 
 Successful setup ends with `Status : Success` and a connect command such as
 `ssh ubuntu-dev`. Command exit status is 0 for verified success, 1 for failure,
@@ -69,7 +65,8 @@ Common problems:
 - Invalid/missing key: restore its matching public partner or select another pair.
 - Alias conflict: choose another alias; resolve advanced entries manually.
 - Installation failure: check ownership, permissions, and disk space on Ubuntu.
-- Verification failure: unlock the selected key in the agent and check server
+- Verification failure: enter the selected key's passphrase or explicitly retry
+  agent loading through main menu 7, and check server
   public-key policy. A bastion/proxy-dependent target cannot pass the direct check.
 
 ## Manual end-to-end acceptance
@@ -79,8 +76,8 @@ local SSH files and that account's authorized keys.
 
 1. Run `.\devops.ps1 ssh setup`; enter your server, account, and unused alias.
    Select a new key, review paths, and confirm. Verify the host fingerprint and
-   respond to native authentication prompts. For an encrypted key, load it into
-   the agent and retry verification if necessary.
+   respond to native authentication prompts. For an encrypted key, test both
+   approved agent loading and declined setup with native passphrase input.
 2. Require `Status : Success`, then run `ssh <alias>` and confirm the expected
    Ubuntu account. Exit the remote session.
 3. Rerun with identical values and the existing key. Confirm there is one alias
@@ -95,9 +92,8 @@ local SSH files and that account's authorized keys.
 
    ```powershell
    $privateKey = Join-Path $HOME '.ssh/devops_ubuntu'
-   ssh -F NUL -i $privateKey -o IdentitiesOnly=yes -o BatchMode=yes -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o StrictHostKeyChecking=ask -o ConnectTimeout=10 -p 22 -l alice server.example true
+   ssh -F NUL -i $privateKey -o IdentitiesOnly=yes -o BatchMode=no -o PreferredAuthentications=publickey -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o StrictHostKeyChecking=ask -o ConnectTimeout=10 -p 22 -l alice server.example true
    $LASTEXITCODE
    ```
 
-   Require exit 0. Failure with an unloaded encrypted key is an unattended
-   authentication limitation, even if interactive login works.
+   Require exit 0. An unloaded encrypted key may prompt for its passphrase.

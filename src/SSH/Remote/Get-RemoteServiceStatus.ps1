@@ -8,7 +8,9 @@ function Get-RemoteServiceStatus {
 
         [Parameter(Mandatory = $true)]
         [ValidateNotNullOrEmpty()]
-        [string]$ServiceName
+        [string]$ServiceName,
+
+        [switch]$PrepareAuthentication
     )
 
     # Normalize the service name.
@@ -69,6 +71,7 @@ systemctl show "$service_name" \
 
     # Execute using the existing SSH executor.
     $result = Invoke-SSHCommand `
+        -PrepareAuthentication:$PrepareAuthentication `
         -HostAlias $HostAlias `
         -Command $remoteCommand
 

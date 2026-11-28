@@ -17,6 +17,7 @@ Describe 'SSH Quick Setup orchestration' {
             $script:answers.Dequeue()
         }
         Mock Get-Command { [pscustomobject]@{ Source = 'fake-ssh' } } -ParameterFilter { $Name -contains 'ssh' -or $Name -contains 'ssh-keygen' }
+        Mock Initialize-SSHAuthentication { }
         Mock Get-SSHKey { [pscustomobject]@{ HasPrivate = $true; HasPublic = $true; PrivatePath = $script:keyPath; Fingerprint = 'SHA256:fixture' } }
         Mock Test-SSHKey { [pscustomobject]@{ IsValid = $true } }
         Mock New-SSHKey { [pscustomobject]@{ PrivatePath = $script:keyPath } }
@@ -69,6 +70,7 @@ Describe 'SSH Quick Setup orchestration' {
         $result = Start-SSHQuickSetup
         $result.Status | Should Be Success
         $result.CompletedSteps.Count | Should Be 6
+        Assert-MockCalled Initialize-SSHAuthentication -Times 1 -Exactly -ParameterFilter { $HostAlias -eq 'work' } -Scope It
         Assert-MockCalled Test-SSHKey -Times 1 -Exactly -ParameterFilter { $PrivateKeyPath -eq $script:keyPath } -Scope It
         Assert-MockCalled New-SSHKey -Times 0 -Exactly -Scope It
         Assert-MockCalled Install-SSHPublicKey -Times 1 -Exactly -ParameterFilter { $PublicKeyPath -eq "$script:keyPath.pub" -and $InteractiveAuthentication } -Scope It
@@ -169,7 +171,7 @@ Describe 'SSH Quick Setup orchestration' {
     It 'does not treat initial password login as proof of key authentication' {
         Mock Invoke-SSHQuickSetupClient {
             if ($Capture) { @('hostname server.example', 'user alice', 'port 22', "identityfile $script:keyPath") }
-            elseif ($Arguments -contains 'BatchMode=yes') { throw 'Key authentication failed; unlock with ssh-add' }
+            elseif ($Arguments -contains 'PreferredAuthentications=publickey') { throw 'Key authentication failed; unlock with ssh-add' }
         }
         Set-SetupAnswers @('work', 'server.example', 'alice', '', '1', '1', 'yes', 'no')
         $result = Start-SSHQuickSetup
@@ -180,8 +182,8 @@ Describe 'SSH Quick Setup orchestration' {
     It 'constrains verification to the explicit key with no password fallback or inherited identities' {
         Set-SetupAnswers
         (Start-SSHQuickSetup).Success | Should Be $true
-        $verify = @($script:nativeCalls | Where-Object { $_ -contains 'BatchMode=yes' })[0]
-        foreach ($option in @('-i', $script:keyPath, 'IdentitiesOnly=yes', 'BatchMode=yes', 'PreferredAuthentications=publickey', 'PasswordAuthentication=no', 'KbdInteractiveAuthentication=no', 'StrictHostKeyChecking=ask', 'ConnectTimeout=10', '-F', 'NUL')) {
+        $verify = @($script:nativeCalls | Where-Object { $_ -contains 'PreferredAuthentications=publickey' })[0]
+        foreach ($option in @('-i', $script:keyPath, 'IdentitiesOnly=yes', 'BatchMode=no', 'PreferredAuthentications=publickey', 'PasswordAuthentication=no', 'KbdInteractiveAuthentication=no', 'StrictHostKeyChecking=ask', 'ConnectTimeout=10', '-F', 'NUL')) {
             ($verify -contains $option) | Should Be $true
         }
         ($verify -contains 'StrictHostKeyChecking=no') | Should Be $false

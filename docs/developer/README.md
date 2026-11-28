@@ -5,6 +5,9 @@ module or a command-dispatch framework. Read the current source alongside these
 guides; the current setup wizard orchestrates the existing feature functions.
 
 - [SSH Quick Setup](ssh-quick-setup.md): orchestration, authentication, and tests.
+- [T15b implementation report](../T15b-SSH-AGENT-MANAGEMENT.md): shared agent
+  preparation, integration audit, test results and pending manual acceptance.
+- [Roadmap](../ROADMAP.md): T15b before T16; T25 remains Quick Deploy.
 
 - [Architecture](architecture.md): entry point, menus, loading, data flow, errors.
 - [Project structure](project-structure.md): source, tests, and existing artifacts.

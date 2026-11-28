@@ -5,6 +5,8 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 ## Implemented features
 
+- Optional SSH Agent Management, approved Windows service setup, custom identity
+  loading, and shared authentication preparation across interactive SSH features.
 - SSH Quick Setup: one guided command to configure, install, and verify key login.
 - List, create, update, and delete simple SSH configuration entries.
 - Back up configuration before updates and deletion; preview deletion.
@@ -25,7 +27,8 @@ automatic SSH server configuration feature.
 The verified client environment is Windows PowerShell 5.1 on Windows with `ssh`
 and `ssh-keygen` in PATH. PowerShell 7 and Linux clients are not verified.
 Ubuntu needs OpenSSH Server and an account you can already authenticate to.
-SSH Agent is optional; T14 can prompt for a private-key passphrase directly.
+SSH Agent is optional; SSH can prompt for a private-key passphrase directly.
+Main menu **7** opens [SSH Agent Management](docs/user/ssh-agent-management.md).
 See [installation](docs/user/installation.md) for server prerequisites.
 
 ```powershell
@@ -70,6 +73,12 @@ and [remote function reference](docs/developer/ssh-module.md#invoke-sshcommand).
 - [Historical SSH installer audit](docs/T09.4-SSH-PUBLIC-KEY-INSTALL.md).
 
 ## Tests and project status
+
+T15b is **IMPLEMENTED — PENDING MANUAL ACCEPTANCE**. Its 65 new tests and 118
+existing feature checks pass in isolated processes; full-suite discovery still
+has pre-existing failures. See the [implementation report, exact commands and
+manual checklist](docs/T15b-SSH-AGENT-MANAGEMENT.md) and [roadmap](docs/ROADMAP.md).
+T16 Remote Log Management remains next; T25 remains Quick Deploy.
 
 ```powershell
 Import-Module Pester -RequiredVersion 3.4.0

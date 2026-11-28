@@ -1,5 +1,19 @@
 # Testing
 
+## T15b verification (2026-11-28)
+
+**IMPLEMENTED — PENDING MANUAL ACCEPTANCE**. Windows PowerShell 5.1.26100.9818,
+Pester 3.4.0: agent unit tests 47/0, authentication integration 18/0, menu 17/0,
+Quick Setup 32/0, config 14/0, key 19/0, installer 25/0, T15 service 11/0
+(passed/failed; all zero skipped). The 183 isolated passing assertions include
+new T14 collector output fixtures. Real passphrase/UAC/Ubuntu acceptance remains
+pending. No real service or identity was changed.
+
+Whole-repo invocation remains broken: 6 passed / 14 failed after nested discovery
+corrupts Pester state. An untouched HEAD archive reproduces 6 passed / 12 failed
+before the two new suites existed; these counts do not represent feature coverage.
+See the [exact commands, audit and checklist](../T15b-SSH-AGENT-MANAGEMENT.md).
+
 [Developer guide](README.md)
 
 ## T14 completion and verification

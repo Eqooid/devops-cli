@@ -1,5 +1,9 @@
 # Troubleshooting
 
+For optional agent startup, UAC cancellation, empty/inaccessible state, custom
+identity loading and repeated passphrase prompts, see
+[SSH Agent troubleshooting](ssh-agent-management.md#troubleshooting).
+
 [User guide](README.md)
 
 Run local checks in PowerShell unless a block is marked Bash. Substitute your

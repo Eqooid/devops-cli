@@ -42,6 +42,8 @@ function Import-DevOpsFunction {
 $scriptFiles = @(
     (Join-Path $projectRoot "src/UI/Show-Menu.ps1")
     (Join-Path $projectRoot "src/UI/Write-DevOpsUI.ps1")
+    (Join-Path $projectRoot "src/SSH/Agent/SSHAgent.ps1")
+    (Join-Path $projectRoot "src/SSH/Agent/Show-SSHAgentMenu.ps1")
     (Join-Path $configDirectory "New-SSHConfig.ps1")
     (Join-Path $configDirectory "Get-SSHConfig.ps1")
     (Join-Path $configDirectory "Set-SSHConfig.ps1")
@@ -248,7 +250,7 @@ function Show-SSHConnectionMenu {
                 Invoke-DevOpsAction {
                     $aliasName = Read-Host "SSH alias"
 
-                    Connect-SSH -Alias $aliasName
+                    Connect-SSH -Alias $aliasName -PrepareAuthentication
                 }
             }
 
@@ -319,6 +321,7 @@ function Show-SSHKeyMenu {
 
                     if ($confirm -ceq "yes") {
                         $result = Install-SSHPublicKey `
+                            -PrepareAuthentication `
                             -Alias $aliasName `
                             -PublicKeyPath $publicKeyPath
                         $result | Format-List | Out-Host
@@ -356,7 +359,7 @@ function Invoke-RemoteSystemInfoMenuAction {
 
         # The presentation function handles SSH and its own error messages.
         # Suppress its Boolean return value in the interactive menu.
-        $null = Show-RemoteSystemInfo -HostAlias $aliasName.Trim()
+        $null = Show-RemoteSystemInfo -HostAlias $aliasName.Trim() -PrepareAuthentication
     }
 }
 
@@ -395,7 +398,7 @@ function Show-RemoteServiceMenu {
                     Write-Host ""
 
                     $services = @(
-                        Get-RemoteService -HostAlias $aliasName
+                        Get-RemoteService -HostAlias $aliasName -PrepareAuthentication
                     )
 
                     if ($services.Count -eq 0) {
@@ -442,6 +445,7 @@ function Show-RemoteServiceMenu {
                     Write-Host ""
 
                     $service = Get-RemoteServiceStatus `
+                        -PrepareAuthentication `
                         -HostAlias $aliasName `
                         -ServiceName $serviceName
 
@@ -516,6 +520,7 @@ function Show-RemoteServiceMenu {
                         -ForegroundColor Yellow
 
                     $result = Invoke-RemoteServiceAction `
+                        -PrepareAuthentication `
                         -HostAlias $aliasName `
                         -ServiceName $serviceName `
                         -Action $selectedAction
@@ -572,7 +577,8 @@ function Start-DevOpsCLI {
                 'SSH Connection',
                 'SSH Key Management',
                 'Remote System Information',
-                'Remote Service Management'
+                'Remote Service Management',
+                'SSH Agent Management'
             ) `
             -Root `
             -Descriptions @(
@@ -581,7 +587,8 @@ function Start-DevOpsCLI {
                 'Connect to Linux servers',
                 'Manage SSH authentication keys',
                 'View Linux server system information',
-                'Inspect Linux services and their status'
+                'Inspect Linux services and their status',
+                'Manage optional SSH authentication caching'
             )
 
         switch ($choice) {
@@ -606,6 +613,9 @@ function Start-DevOpsCLI {
             }
             "6" {
                 Show-RemoteServiceMenu
+            }
+            "7" {
+                Show-SSHAgentMenu
             }
             "0" {
                 Write-Host "Goodbye!"
