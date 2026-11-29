@@ -8,10 +8,16 @@ function Show-SSHAgentMenu {
         Invoke-DevOpsAction {
             switch ($choice) {
                 '1' {
+                    $source = Show-Menu -Title 'QUICK SSH AGENT SETUP' -Items @('Use a saved SSH profile', 'Use a private key path or skip identity loading')
+                    if ($source -eq 1) {
+                        $profile = Select-SSHProfile
+                        if (-not $profile) { return }
+                    }
+                    elseif ($source -ne 2) { return }
+
                     $status = Start-SSHAgentSetup
                     if ($status.Accessible) {
-                        $aliasName = Read-Host 'SSH alias (Enter to select a private key path instead)'
-                        if ($aliasName) { Initialize-SSHAuthentication -HostAlias $aliasName -Explicit }
+                        if ($source -eq 1) { Initialize-SSHAuthentication -HostAlias $profile.Alias -Explicit }
                         else {
                             $path = Read-Host 'Private key path (Enter to skip)'
                             if ($path) {

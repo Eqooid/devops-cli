@@ -103,11 +103,15 @@ Describe 'Remote collector contracts and authentication propagation' {
         }
     }
     It 'preserves T14 system information fields while forwarding the opt-in' {
+        Mock Get-SSHConfig { throw 'Must not load saved profiles for an explicit alias' }
+        Mock Show-Menu { throw 'Must not prompt for a profile' }
         $script:remoteOutput = "HOSTNAME=fixture`nOS=Ubuntu`nKERNEL=6`nARCH=x86_64`nCPU_COUNT=2`nMEM_TOTAL=1073741824`nMEM_USED=0`nMEM_AVAILABLE=1073741824`nDISK_TOTAL_KB=1048576`nDISK_USED_KB=0`nDISK_PERCENT=0%`nUPTIME=up 1 day"
         $result = Get-RemoteSystemInfo work -PrepareAuthentication
         $result.Hostname | Should Be 'fixture'
         $result.MemoryTotalGiB | Should Be 1
-        Assert-MockCalled Invoke-SSHCommand -Times 1 -Exactly -Scope It -ParameterFilter { $PrepareAuthentication }
+        Assert-MockCalled Invoke-SSHCommand -Times 1 -Exactly -Scope It -ParameterFilter { $HostAlias -ceq 'work' -and $PrepareAuthentication }
+        Assert-MockCalled Get-SSHConfig -Times 0 -Exactly -Scope It
+        Assert-MockCalled Show-Menu -Times 0 -Exactly -Scope It
     }
     It 'preserves T15 list output and forwards authentication preparation' {
         $script:remoteOutput = 'demo.service loaded active running Demo service'
@@ -148,12 +152,32 @@ Describe 'Interactive menu and local-only boundaries' {
         Assert-MockCalled Initialize-SSHAuthentication -Times 0 -Exactly -Scope It
     }
     It 'uses explicit preparation from Quick Agent Setup' {
+        Mock Get-SSHConfig { [pscustomobject]@{ Alias = 'other' }; [pscustomobject]@{ Alias = 'work' } }
         Mock Get-SSHAgentStatus { [pscustomobject]@{ Accessible = $true } }
         Mock Start-SSHAgentSetup { [pscustomobject]@{ Accessible = $true } }
         Mock Initialize-SSHAuthentication { }
-        $script:choices.Enqueue(1); $script:choices.Enqueue(0)
+        $script:choices.Enqueue(1); $script:choices.Enqueue(1); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
         Show-SSHAgentMenu
         Assert-MockCalled Initialize-SSHAuthentication -Times 1 -Exactly -Scope It -ParameterFilter { $HostAlias -eq 'work' -and $Explicit }
+    }
+    It 'cancels profile selection before starting the agent' {
+        Mock Get-SSHConfig { [pscustomobject]@{ Alias = 'work' } }
+        Mock Start-SSHAgentSetup { }
+        $script:choices.Enqueue(1); $script:choices.Enqueue(1); $script:choices.Enqueue(0); $script:choices.Enqueue(0)
+        Show-SSHAgentMenu
+        Assert-MockCalled Start-SSHAgentSetup -Times 0 -Exactly -Scope It
+        Assert-MockCalled Initialize-SSHAuthentication -Times 0 -Exactly -Scope It
+    }
+    It 'supports entering a private key path without a saved profile' {
+        Mock Get-SSHConfig { }
+        Mock Get-SSHAgentStatus { [pscustomobject]@{ Accessible = $true } }
+        Mock Start-SSHAgentSetup { [pscustomobject]@{ Accessible = $true } }
+        Mock Read-Host { if ($Prompt -like 'Private key path*') { 'fixture-key' } else { 'yes' } }
+        Mock Add-SSHAgentIdentity { $true }
+        $script:choices.Enqueue(1); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
+        Show-SSHAgentMenu
+        Assert-MockCalled Get-SSHConfig -Times 0 -Exactly -Scope It
+        Assert-MockCalled Add-SSHAgentIdentity -Times 1 -Exactly -Scope It
     }
     It 'routes the seventh main menu option and returns without setup' {
         Mock Show-SSHAgentMenu { }

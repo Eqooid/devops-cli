@@ -14,8 +14,9 @@ From the main menu, choose **8. Remote Log Management**:
 | 8 | Search Logs |
 | 0 | Back |
 
-Quick Scan asks for the SSH alias and inspects the last 24 hours. It reports
-critical (priority 0–2) and general errors (0–3), currently failed systemd
+Select a saved SSH profile for Quick Scan or an individual view. Quick Scan
+inspects the last 24 hours. It reports critical (priority 0–2) and general
+errors (0–3), currently failed systemd
 services, service and kernel errors, SSH authentication failure messages, and
 errors from the current boot. Failed services reflect current systemd state.
 Historical errors and SSH authentication failure evidence warrant review.

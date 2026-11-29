@@ -66,7 +66,7 @@ For individual actions, choose **4 > 2** to generate a key, **2 > 2** to create
 an alias, and **4 > 4** to install its public key. Choose **3 > 2** to connect.
 Use **Up/Down** and **Enter**, or press **1-9** without Enter. **Esc** and **0** return from submenus; the main menu uses
 **0** to exit. The connection test checks TCP only; it does not verify login.
-Choose **5**, enter an SSH alias, and press Enter after the system information
+Choose **5**, select a saved SSH profile, and press Enter after the system information
 display to return to the main menu. See the [remote system information guide](docs/user/getting-started.md#remote-system-information-t14)
 and [remote function reference](docs/developer/ssh-module.md#invoke-sshcommand).
 

@@ -154,7 +154,8 @@ function Show-SSHConfigMenu {
 
             "3" {
                 Invoke-DevOpsAction {
-                    $aliasName = Read-Host "SSH alias to update"
+                    $profile = Select-SSHProfile
+                    if (-not $profile) { return }
 
                     Write-Host ""
                     Write-Host "Leave a field empty to keep its current value."
@@ -166,7 +167,7 @@ function Show-SSHConfigMenu {
                     $identityFile = Read-Host "New identity file"
 
                     $parameters = @{
-                        Alias = $aliasName
+                        Alias = $profile.Alias
                     }
 
                     if (-not [string]::IsNullOrWhiteSpace($hostName)) {
@@ -197,18 +198,19 @@ function Show-SSHConfigMenu {
 
             "4" {
                 Invoke-DevOpsAction {
-                    $aliasName = Read-Host "SSH alias to delete"
+                    $profile = Select-SSHProfile
+                    if (-not $profile) { return }
 
                     Write-Host ""
                     Write-Host "Previewing the deletion:"
-                    Remove-SSHConfig -Alias $aliasName -WhatIf
+                    Remove-SSHConfig -Alias $profile.Alias -WhatIf
 
                     Write-Host ""
                     $confirm = Read-Host "Delete this alias? (yes/no)"
 
                     if ($confirm -ceq "yes") {
                         Remove-SSHConfig `
-                            -Alias $aliasName `
+                            -Alias $profile.Alias `
                             -Confirm:$false
                         Write-DevOpsMessage 'SSH configuration deleted.' -Level OK
                     }
@@ -241,9 +243,10 @@ function Show-SSHConnectionMenu {
 
             "1" {
                 Invoke-DevOpsAction {
-                    $aliasName = Read-Host "SSH alias"
+                    $profile = Select-SSHProfile
+                    if (-not $profile) { return }
 
-                    $result = Test-SSHConnection -Alias $aliasName
+                    $result = Test-SSHConnection -Alias $profile.Alias
                     $result | Format-List | Out-Host
                     if ($result.Reachable) { Write-DevOpsMessage 'TCP port reachable; SSH login has not been verified.' -Level OK }
                     else { Write-DevOpsMessage "TCP port unreachable. $($result.Error)" -Level ERROR }
@@ -252,9 +255,10 @@ function Show-SSHConnectionMenu {
 
             "2" {
                 Invoke-DevOpsAction {
-                    $aliasName = Read-Host "SSH alias"
+                    $profile = Select-SSHProfile
+                    if (-not $profile) { return }
 
-                    Connect-SSH -Alias $aliasName -PrepareAuthentication
+                    Connect-SSH -Alias $profile.Alias -PrepareAuthentication
                 }
             }
 
@@ -316,7 +320,8 @@ function Show-SSHKeyMenu {
 
             "4" {
                 Invoke-DevOpsAction {
-                    $aliasName = Read-Host "SSH alias"
+                    $profile = Select-SSHProfile
+                    if (-not $profile) { return }
                     $publicKeyPath = Read-Host "Public key path"
 
                     Write-Host ""
@@ -326,7 +331,7 @@ function Show-SSHKeyMenu {
                     if ($confirm -ceq "yes") {
                         $result = Install-SSHPublicKey `
                             -PrepareAuthentication `
-                            -Alias $aliasName `
+                            -Alias $profile.Alias `
                             -PublicKeyPath $publicKeyPath
                         $result | Format-List | Out-Host
                         if ($result.Success) { Write-DevOpsMessage "Public key: $($result.Status)." -Level OK }
@@ -354,16 +359,12 @@ function Show-SSHKeyMenu {
 # STEP 8: Remote System Information menu action.
 function Invoke-RemoteSystemInfoMenuAction {
     Invoke-DevOpsAction {
-        $aliasName = Read-Host "SSH alias"
-
-        if ([string]::IsNullOrWhiteSpace($aliasName)) {
-            Write-DevOpsMessage 'SSH alias is required.' -Level WARN
-            return
-        }
+        $profile = Select-SSHProfile
+        if (-not $profile) { return }
 
         # The presentation function handles SSH and its own error messages.
         # Suppress its Boolean return value in the interactive menu.
-        $null = Show-RemoteSystemInfo -HostAlias $aliasName.Trim() -PrepareAuthentication
+        $null = Show-RemoteSystemInfo -HostAlias $profile.Alias -PrepareAuthentication
     }
 }
 
@@ -390,11 +391,8 @@ function Show-RemoteServiceMenu {
             "1" {
                 Invoke-DevOpsAction {
 
-                    $aliasName = Read-Host "SSH alias"
-
-                    if ([string]::IsNullOrWhiteSpace($aliasName)) {
-                        throw "SSH alias cannot be empty."
-                    }
+                    $profile = Select-SSHProfile
+                    if (-not $profile) { return }
 
                     Write-Host ""
                     Write-Host "Retrieving remote services..." `
@@ -402,7 +400,7 @@ function Show-RemoteServiceMenu {
                     Write-Host ""
 
                     $services = @(
-                        Get-RemoteService -HostAlias $aliasName -PrepareAuthentication
+                        Get-RemoteService -HostAlias $profile.Alias -PrepareAuthentication
                     )
 
                     if ($services.Count -eq 0) {
@@ -431,11 +429,8 @@ function Show-RemoteServiceMenu {
             "2" {
                 Invoke-DevOpsAction {
 
-                    $aliasName = Read-Host "SSH alias"
-
-                    if ([string]::IsNullOrWhiteSpace($aliasName)) {
-                        throw "SSH alias cannot be empty."
-                    }
+                    $profile = Select-SSHProfile
+                    if (-not $profile) { return }
 
                     $serviceName = Read-Host "Service name (e.g. ssh)"
 
@@ -450,7 +445,7 @@ function Show-RemoteServiceMenu {
 
                     $service = Get-RemoteServiceStatus `
                         -PrepareAuthentication `
-                        -HostAlias $aliasName `
+                        -HostAlias $profile.Alias `
                         -ServiceName $serviceName
 
                     Write-Host "SERVICE INFORMATION" `
@@ -491,11 +486,8 @@ function Show-RemoteServiceMenu {
 
                 Invoke-DevOpsAction {
 
-                    $aliasName = Read-Host "SSH alias"
-
-                    if ([string]::IsNullOrWhiteSpace($aliasName)) {
-                        throw "SSH alias cannot be empty."
-                    }
+                    $profile = Select-SSHProfile
+                    if (-not $profile) { return }
 
                     $serviceName = Read-Host "Service name"
 
@@ -507,7 +499,7 @@ function Show-RemoteServiceMenu {
                     Write-Host "Requested action: $selectedAction" `
                         -ForegroundColor Yellow
 
-                    Write-Host "SSH host: $aliasName"
+                    Write-Host "SSH host: $($profile.Alias)"
                     Write-Host "Service: $serviceName"
                     Write-Host ""
 
@@ -525,7 +517,7 @@ function Show-RemoteServiceMenu {
 
                     $result = Invoke-RemoteServiceAction `
                         -PrepareAuthentication `
-                        -HostAlias $aliasName `
+                        -HostAlias $profile.Alias `
                         -ServiceName $serviceName `
                         -Action $selectedAction
 

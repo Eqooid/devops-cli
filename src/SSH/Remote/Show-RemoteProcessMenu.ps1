@@ -40,12 +40,9 @@ function Show-RemoteProcessMenu {
         if ($choice -eq 0) { return }
         if ($choice -lt 1 -or $choice -gt 5) { continue }
         Invoke-DevOpsAction {
-            $profiles = @(Get-SSHConfig)
-            if (-not $profiles.Count) { Write-DevOpsMessage 'No saved SSH profiles. Create one in SSH Configuration first.' -Level WARN; return }
-            $selection = Show-Menu -Title 'SELECT SSH PROFILE' -Items @($profiles | ForEach-Object { $_.Alias })
-            if ($selection -eq 0) { return }
-            if ($selection -lt 1 -or $selection -gt $profiles.Count) { throw 'Select a listed SSH profile.' }
-            $alias = $profiles[$selection - 1].Alias
+            $profile = Select-SSHProfile
+            if (-not $profile) { return }
+            $alias = $profile.Alias
             Write-Host "Host $alias"
             if ($choice -in @(4,5)) {
                 $text = Read-Host 'PID (Enter to cancel)'

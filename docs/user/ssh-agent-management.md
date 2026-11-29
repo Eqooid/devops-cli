@@ -21,15 +21,17 @@ Choose main menu **7. SSH Agent Management**:
 | 7 | Remove SSH Identity |
 | 0 | Back |
 
-Quick Setup checks accessibility, explains service changes and asks for approval
+Quick Setup starts by asking whether to use a saved SSH profile or a private
+key path. Select the profile before continuing with the saved-profile option.
+Quick Setup then checks accessibility, explains service changes and asks for approval
 when needed. A disabled service is changed to **Manual** startup, then started.
 There is no automatic-startup option. Existing startup configuration is retained
 unless the service is disabled. If administrator rights are needed, Windows UAC
 elevates only the service operation; the CLI and key loading stay under your
 current account. Cancelling UAC or failing startup leaves standard SSH available.
 
-Once accessible, enter a host alias to resolve its configured identities, or
-leave the alias blank and enter an explicit private key path. Confirm loading;
+Once accessible, the selected profile supplies its configured identities. In
+private-key path mode, enter a path or press Enter to skip loading. Confirm loading.
 OpenSSH requests the passphrase through the terminal. Final status is displayed.
 Individual Start, Stop, Add and Remove actions use the same underlying functions.
 Stopping explains the effect on other applications and requires confirmation.

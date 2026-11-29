@@ -82,7 +82,7 @@ Describe 'Menu key mapping' {
 
 Describe 'Menu integration' {
     BeforeEach {
-        $script:choices = New-Object 'System.Collections.Generic.Queue[int]'
+        $script:choices = New-Object 'System.Collections.Generic.Queue[object]'
         Mock Show-Menu {
             if ($script:choices.Count -eq 0) { throw 'Unexpected menu prompt' }
             $script:choices.Dequeue()
@@ -91,41 +91,102 @@ Describe 'Menu integration' {
         Mock Wait-DevOpsInput { }
         Mock Write-Host { }
         Mock Read-Host { 'fixture' }
+        Mock Get-SSHConfig {
+            [pscustomobject]@{ Alias = 'other' }
+            [pscustomobject]@{ Alias = 'Fixture'; HostName = 'example'; User = 'alice'; Port = 22; IdentityFile = 'key' }
+        }
     }
     It 'routes configuration listing to the table with actual config properties' {
         $script:choices.Enqueue(1); $script:choices.Enqueue(0)
-        Mock Get-SSHConfig { [pscustomobject]@{ Alias = 'fixture'; HostName = 'example'; User = 'alice'; Port = 22; IdentityFile = 'key' } }
         Mock Show-SSHConfigTable { }
         Show-SSHConfigMenu
-        Assert-MockCalled Show-SSHConfigTable -Times 1 -Exactly -Scope It -ParameterFilter { $Configurations[0].User -eq 'alice' }
+        Assert-MockCalled Show-SSHConfigTable -Times 1 -Exactly -Scope It -ParameterFilter { $Configurations[1].User -eq 'alice' }
+    }
+    It 'accepts a typed alias when creating a configuration' {
+        $script:choices.Enqueue(2); $script:choices.Enqueue(0)
+        Mock Read-Host {
+            switch ($Prompt) {
+                'SSH alias' { 'NewTarget' }
+                'HostName / IP address' { 'new.example' }
+                'Ubuntu username' { 'alice' }
+                default { '' }
+            }
+        }
+        Mock New-SSHConfig { }
+        Show-SSHConfigMenu
+        Assert-MockCalled New-SSHConfig -Times 1 -Exactly -Scope It -ParameterFilter { $Alias -ceq 'NewTarget' }
+        Assert-MockCalled Get-SSHConfig -Times 0 -Exactly -Scope It
+    }
+    It 'updates the selected profile with only the entered fields' {
+        $script:choices.Enqueue(3); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
+        Mock Read-Host { if ($Prompt -eq 'New port') { '2222' } else { '' } }
+        Mock Set-SSHConfig { }
+        Show-SSHConfigMenu
+        Assert-MockCalled Set-SSHConfig -Times 1 -Exactly -Scope It -ParameterFilter { $Alias -ceq 'Fixture' -and $Port -eq 2222 -and -not $HostName }
+    }
+    It 'previews deletion for the selected profile and requires confirmation' {
+        $script:choices.Enqueue(4); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
+        Mock Remove-SSHConfig { }
+        Show-SSHConfigMenu
+        Assert-MockCalled Remove-SSHConfig -Times 1 -Exactly -Scope It
+        Assert-MockCalled Remove-SSHConfig -Times 1 -Exactly -Scope It -ParameterFilter { $Alias -ceq 'Fixture' }
+        Assert-MockCalled Read-Host -Times 1 -Exactly -Scope It -ParameterFilter { $Prompt -eq 'Delete this alias? (yes/no)' }
     }
     It 'reports an unreachable port without claiming login success' {
-        $script:choices.Enqueue(1); $script:choices.Enqueue(0)
+        $script:choices.Enqueue(1); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
         Mock Test-SSHConnection { [pscustomobject]@{ Reachable = $false; Error = 'timeout' } }
         Mock Write-DevOpsMessage { }
         Show-SSHConnectionMenu
-        Assert-MockCalled Test-SSHConnection -Times 1 -Exactly -Scope It -ParameterFilter { $Alias -eq 'fixture' }
+        Assert-MockCalled Test-SSHConnection -Times 1 -Exactly -Scope It -ParameterFilter { $Alias -ceq 'Fixture' }
+        Assert-MockCalled Show-Menu -Times 1 -Exactly -Scope It -ParameterFilter { $Title -eq 'SELECT SSH PROFILE' -and ($Items -join ',') -ceq 'other,Fixture' }
         Assert-MockCalled Write-DevOpsMessage -Times 1 -Scope It -ParameterFilter { $Level -eq 'ERROR' -and $Message -match 'timeout' }
     }
     It 'calls the existing SSH session handler' {
-        $script:choices.Enqueue(2); $script:choices.Enqueue(0)
+        $script:choices.Enqueue(2); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
         Mock Connect-SSH { }
         Show-SSHConnectionMenu
-        Assert-MockCalled Connect-SSH -Times 1 -Exactly -Scope It -ParameterFilter { $Alias -eq 'fixture' }
+        Assert-MockCalled Connect-SSH -Times 1 -Exactly -Scope It -ParameterFilter { $Alias -ceq 'Fixture' }
+    }
+    It 'does not dispatch a connection when selection is cancelled or invalid' {
+        Mock Connect-SSH { }
+        Mock Write-DevOpsMessage { }
+        foreach ($selection in @(0, -1, 3, 1.5, '2')) {
+            $script:choices.Enqueue(2); $script:choices.Enqueue($selection); $script:choices.Enqueue(0)
+            Show-SSHConnectionMenu
+        }
+        Assert-MockCalled Connect-SSH -Times 0 -Exactly -Scope It
+        Assert-MockCalled Read-Host -Times 0 -Exactly -Scope It
+        Assert-MockCalled Write-DevOpsMessage -Times 4 -Exactly -Scope It -ParameterFilter { $Message -eq 'Select a listed SSH profile.' }
+    }
+    It 'reports an empty profile list and returns without dispatching' {
+        $script:choices.Enqueue(2); $script:choices.Enqueue(0)
+        Mock Get-SSHConfig { }
+        Mock Connect-SSH { }
+        Mock Write-DevOpsMessage { }
+        Show-SSHConnectionMenu
+        Assert-MockCalled Show-Menu -Times 0 -Exactly -Scope It -ParameterFilter { $Title -eq 'SELECT SSH PROFILE' }
+        Assert-MockCalled Connect-SSH -Times 0 -Exactly -Scope It
+        Assert-MockCalled Write-DevOpsMessage -Times 1 -Exactly -Scope It -ParameterFilter { $Level -eq 'WARN' -and $Message -match 'No saved SSH profiles' }
+    }
+    It 'passes the selected alias from the main menu to system information' {
+        $script:choices.Enqueue(5); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
+        Mock Show-RemoteSystemInfo { }
+        Start-DevOpsCLI
+        Assert-MockCalled Show-RemoteSystemInfo -Times 1 -Exactly -Scope It -ParameterFilter { $HostAlias -ceq 'Fixture' -and $PrepareAuthentication }
     }
     It 'does not install a public key without explicit yes' {
-        $script:choices.Enqueue(4); $script:choices.Enqueue(0)
+        $script:choices.Enqueue(4); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
         Mock Install-SSHPublicKey { throw 'Must not install' }
         Show-SSHKeyMenu
         Assert-MockCalled Install-SSHPublicKey -Times 0 -Exactly -Scope It
     }
     It 'calls the existing public key installer after confirmation and reports its result' {
-        $script:choices.Enqueue(4); $script:choices.Enqueue(0)
+        $script:choices.Enqueue(4); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
         Mock Read-Host { if ($Prompt -eq 'Continue? (yes/no)') { 'yes' } else { 'fixture' } }
         Mock Install-SSHPublicKey { [pscustomobject]@{ Success = $true; Status = 'ALREADY_INSTALLED' } }
         Mock Write-DevOpsMessage { }
         Show-SSHKeyMenu
-        Assert-MockCalled Install-SSHPublicKey -Times 1 -Exactly -Scope It -ParameterFilter { $Alias -eq 'fixture' -and $PublicKeyPath -eq 'fixture' }
+        Assert-MockCalled Install-SSHPublicKey -Times 1 -Exactly -Scope It -ParameterFilter { $Alias -ceq 'Fixture' -and $PublicKeyPath -eq 'fixture' }
         Assert-MockCalled Write-DevOpsMessage -Times 1 -Scope It -ParameterFilter { $Level -eq 'OK' -and $Message -match 'ALREADY_INSTALLED' }
     }
     It 'shows a recoverable error and pauses for return to the menu' {

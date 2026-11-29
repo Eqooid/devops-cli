@@ -63,8 +63,10 @@ establish that console rendering or physical keyboard behavior works.
 5. Open Quick Setup, enter disposable target values, and cancel at both key
    menus with Esc/0. Verify no setup changes occur. At review, type `no` to
    cancel; verify the complete plan and remote authorized_keys notice appear.
-6. Test an invalid alias in a read-only connection operation. Verify a red
-   error, Enter returns to the menu, and text prompts have no stray menu keys.
+6. With at least two saved profiles, open **3 > 1**. Press an invalid digit
+   or letter and verify the picker stays open. Select the same profile once
+   with arrows and Enter and once with its digit. Use Esc or 0 to go back
+   without testing a connection. Check that text prompts have no stray menu keys.
    Start configuration deletion or public-key installation and answer `no`;
    verify no changes. Never authorize a write merely to test navigation.
 7. Press Ctrl+C while navigating and while at a text prompt. Verify normal
@@ -90,6 +92,11 @@ SSH-dependent menu actions share optional [authentication preparation](ssh-agent
 Declining setup/loading preserves normal SSH authentication. Local-only actions
 and the TCP reachability test do not offer agent setup.
 
+When an action opens **SELECT SSH PROFILE**, use Up/Down and Enter, or press a
+listed digit directly when there are at most nine profiles. Esc or 0 cancels
+the action. If the list is empty, the CLI shows a message. In either case,
+press Enter at the continue prompt to return to the menu.
+
 Use **0** in a submenu to return to the main menu. Use **0** there to exit with
 **Goodbye!**. These choices do not delete or undo saved work. During an SSH
 session, type `exit` or press Ctrl+D to disconnect first; then press Enter when
@@ -97,9 +104,8 @@ the CLI asks. Avoid interrupting a configuration write or key installation.
 
 ## Remote System Information (T14)
 
-Choose main menu **5 — Remote System Information**, then enter a configured
-SSH alias such as `ubuntu-dev`. Blank input displays a warning; surrounding
-whitespace is trimmed. OpenSSH uses the alias's effective configuration,
+Choose main menu **5 — Remote System Information**, then select a saved
+profile such as `ubuntu-dev`. OpenSSH uses the alias's effective configuration,
 including a custom `IdentityFile`. SSH Agent is optional: default interactive
 authentication permits a private-key passphrase prompt in the terminal.
 
@@ -110,7 +116,7 @@ and verify its fingerprint through a trusted channel first.
 The display contains **SYSTEM**, **MEMORY**, **DISK /**, and **UPTIME** sections.
 Memory and disk sizes are shown in GiB; disk usage is green below 75%, yellow
 from 75%, and red from 90%. All information is collected in one SSH execution.
-Errors display a red `[ERROR]` message. After success, failure, or blank input,
+Errors display a red `[ERROR]` message. After success, failure, or cancellation,
 press Enter at **Press Enter to continue** to return to the main menu.
 Existing arrows, Enter, numeric shortcuts, and Esc/0 navigation still apply.
 
@@ -143,11 +149,11 @@ interactive arbitrary-command menu or additional direct command dispatch.
 3. List configurations with **2 > 1**. Use **3 > 1** to check TCP reachability.
    `Reachable : True` means the port accepted a TCP connection, not that login
    or the key works.
-4. Choose **4 > 4**. Enter alias `ubuntu-dev` and the full local path ending in
+4. Choose **4 > 4**. Select `ubuntu-dev` and enter the full local path ending in
    `ubuntu-dev.pub`. Type exactly lowercase `yes` to authorize the remote change.
    Verify a first-time host fingerprint, then authenticate using an existing
    method. Expect `Status : INSTALLED` or `ALREADY_INSTALLED`.
-5. Choose **3 > 2**, enter `ubuntu-dev`, and log in. Follow
+5. Choose **3 > 2**, select `ubuntu-dev`, and log in. Follow
    [key-only login verification](ssh-key-management.md#verify-key-based-login)
    to prove password fallback is not masking an incorrect key.
 

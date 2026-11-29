@@ -163,21 +163,28 @@ Describe 'Remote log menu and terminal rendering' {
         Mock Get-RemoteLogScan {
             [pscustomobject]@{ Checks = @([pscustomobject]@{ PermissionStatus = 'Restricted' }) }
         }
-        Mock Read-Host { if ($Prompt -like 'SSH alias*') { 'demo' } else { $script:answer } }
+        Mock Get-SSHConfig { [pscustomobject]@{ Alias = 'other' }; [pscustomobject]@{ Alias = 'demo' } }
+        Mock Read-Host { $script:answer }
     }
     It 'declines sudo and returns via Back' {
         $script:answer = 'n'
-        $script:menus.Enqueue(1); $script:menus.Enqueue(0)
+        $script:menus.Enqueue(1); $script:menus.Enqueue(2); $script:menus.Enqueue(0)
         Show-RemoteLogMenu
         Assert-MockCalled Get-RemoteLogScan -Times 1 -Exactly -Scope It -ParameterFilter { $HostAlias -eq 'demo' -and $PrepareAuthentication -and -not $Sudo }
         Assert-MockCalled Get-RemoteLogScan -Times 0 -Exactly -Scope It -ParameterFilter { $Sudo }
     }
     It 'retries with explicit approval and the same alias' {
         $script:answer = 'yes'
-        $script:menus.Enqueue(1); $script:menus.Enqueue(0)
+        $script:menus.Enqueue(1); $script:menus.Enqueue(2); $script:menus.Enqueue(0)
         Show-RemoteLogMenu
         Assert-MockCalled Get-RemoteLogScan -Times 1 -Exactly -Scope It -ParameterFilter { $Sudo -and $HostAlias -eq 'demo' }
-        Assert-MockCalled Read-Host -Times 1 -Exactly -Scope It -ParameterFilter { $Prompt -like 'SSH alias*' }
+        Assert-MockCalled Show-Menu -Times 1 -Exactly -Scope It -ParameterFilter { $Title -eq 'SELECT SSH PROFILE' }
+    }
+    It 'does not scan or prompt for sudo when profile selection is cancelled' {
+        $script:menus.Enqueue(1); $script:menus.Enqueue(0); $script:menus.Enqueue(0)
+        Show-RemoteLogMenu
+        Assert-MockCalled Get-RemoteLogScan -Times 0 -Exactly -Scope It
+        Assert-MockCalled Read-Host -Times 0 -Exactly -Scope It
     }
     It 'strips terminal escapes and embedded newlines and bounds screen output' {
         $hostile = ([string][char]27) + '[2J' + ([char]0x202E) + "`n" + ('x' * 600)

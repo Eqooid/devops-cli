@@ -123,7 +123,7 @@ Use an authorized Ubuntu account and read-only operations. Use existing log
 evidence. Leave services, security settings and log retention intact.
 
 1. Open main menu 8 and run Quick Error Log Scan.
-2. Confirm it asks for one alias and shows the default last 24 hours.
+2. Select one saved profile and confirm it shows the default last 24 hours.
 3. Review all seven diagnostic rows, counts, classifications and recommendations.
 4. Compare system logs with a read-only journalctl query.
 5. View an existing systemd service, and a template instance if one is present.

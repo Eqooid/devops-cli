@@ -101,16 +101,16 @@ Describe 'Process menu integration' {
         Mock Write-Host { }
         Mock Wait-DevOpsInput { }
         Mock Invoke-DevOpsAction { & $Action }
-        Mock Get-SSHConfig { [pscustomobject]@{ Alias='demo' } }
+        Mock Get-SSHConfig { [pscustomobject]@{ Alias='other' }; [pscustomobject]@{ Alias='demo' } }
         Mock Read-Host { if ($Prompt -like 'PID*') { '42' } elseif ($Prompt -like 'Literal*') { 'demo' } else { '' } }
         Mock Invoke-RemoteProcess { [pscustomobject]@{ Status='OK'; Rows=@((New-ProcessFixture)); Identity=$marker; HostAlias='demo' } }
     }
     It 'reaches all five actions through numeric choices and returns' {
         Mock Stop-RemoteProcess { }
-        foreach ($action in 1..5) { $script:choices.Enqueue($action); $script:choices.Enqueue(1) }
+        foreach ($action in 1..5) { $script:choices.Enqueue($action); $script:choices.Enqueue(2) }
         $script:choices.Enqueue(0)
         Show-RemoteProcessMenu
-        Assert-MockCalled Invoke-RemoteProcess -Times 4 -Exactly -Scope It
+        Assert-MockCalled Invoke-RemoteProcess -Times 4 -Exactly -Scope It -ParameterFilter { $HostAlias -eq 'demo' }
         Assert-MockCalled Stop-RemoteProcess -Times 1 -Exactly -Scope It -ParameterFilter { $HostAlias -eq 'demo' -and $ProcessId -eq '42' -and $PrepareAuthentication }
     }
     It 'handles no profiles without SSH' {

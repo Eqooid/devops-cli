@@ -151,6 +151,7 @@ Describe 'Service menu compatibility and explicit confirmation' {
         Mock Wait-DevOpsInput { }
         Mock Write-Host { }
         Mock Write-DevOpsMessage { }
+        Mock Get-SSHConfig { [pscustomobject]@{ Alias = 'other' }; [pscustomobject]@{ Alias = 'fixture' } }
         $script:confirmation = 'YES'
         Mock Read-Host { if ($Prompt -eq 'Type YES to confirm') { $script:confirmation } else { 'fixture' } }
         Mock Invoke-RemoteServiceAction { [pscustomobject]@{ Success = $true; StatusVerified = $true; ExitCode = 0 } }
@@ -159,7 +160,7 @@ Describe 'Service menu compatibility and explicit confirmation' {
         foreach ($confirmation in @('YES', 'yes', 'Yes', 'yEs')) {
             $script:confirmation = $confirmation
             foreach ($choice in @(3, 4, 5)) {
-                $script:choices.Enqueue($choice); $script:choices.Enqueue(0)
+                $script:choices.Enqueue($choice); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
                 Show-RemoteServiceMenu
             }
         }
@@ -170,14 +171,14 @@ Describe 'Service menu compatibility and explicit confirmation' {
     It 'cancels for every other confirmation and returns to the menu' {
         foreach ($confirmation in @('', 'Y', 'no', 'YES please', ' YES ')) {
             $script:confirmation = $confirmation
-            $script:choices.Enqueue(4); $script:choices.Enqueue(0)
+            $script:choices.Enqueue(4); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
             Show-RemoteServiceMenu
         }
         Assert-MockCalled Invoke-RemoteServiceAction -Times 0 -Exactly -Scope It
     }
     It 'reports successful action and a separate status warning' {
         Mock Invoke-RemoteServiceAction { [pscustomobject]@{ Success = $true; ExitCode = 24; StatusVerified = $false; VerificationError = 'Status unavailable' } }
-        $script:choices.Enqueue(4); $script:choices.Enqueue(0)
+        $script:choices.Enqueue(4); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
         Show-RemoteServiceMenu
         Assert-MockCalled Write-DevOpsMessage -Times 1 -Exactly -Scope It -ParameterFilter { $Level -eq 'OK' }
         Assert-MockCalled Write-DevOpsMessage -Times 1 -Exactly -Scope It -ParameterFilter { $Level -eq 'WARN' -and $Message -eq 'Status unavailable' }
@@ -185,7 +186,7 @@ Describe 'Service menu compatibility and explicit confirmation' {
     }
     It 'reports action failure without success' {
         Mock Invoke-RemoteServiceAction { throw 'SSH fixture failure' }
-        $script:choices.Enqueue(4); $script:choices.Enqueue(0)
+        $script:choices.Enqueue(4); $script:choices.Enqueue(2); $script:choices.Enqueue(0)
         Show-RemoteServiceMenu
         Assert-MockCalled Write-DevOpsMessage -Times 1 -Exactly -Scope It -ParameterFilter { $Level -eq 'ERROR' }
         Assert-MockCalled Write-DevOpsMessage -Times 0 -Exactly -Scope It -ParameterFilter { $Level -eq 'OK' }

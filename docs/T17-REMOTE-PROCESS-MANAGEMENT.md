@@ -12,9 +12,10 @@ Windows PowerShell 5.1.26100.9818 and Pester 3.4.0 are installed and used.
 
 The entry point explicitly dot-sources function files. Main option 9 uses
 Show-Menu and Invoke-DevOpsAction, including pause/error recovery and Back.
-The repository has no shared saved-profile selector; T17 combines Get-SSHConfig
-with the existing numeric Show-Menu. The process display reuses T16's terminal
-text sanitizer. Invoke-SSHCommand's existing non-sudo LogInspection transport
+T17 originally combined Get-SSHConfig with the existing numeric Show-Menu.
+T17b moved that selection into the shared `Select-SSHProfile` helper.
+The process display reuses T16's terminal text sanitizer.
+Invoke-SSHCommand's existing non-sudo LogInspection transport
 provides reliable native exit capture, strict host verification, disabled
 forwarding, keepalives and interactive authentication preparation without
 changing the executor or profile format. Direct function calls default to batch.

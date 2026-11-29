@@ -6,9 +6,9 @@ function Show-RemoteLogMenu {
         $choice = Show-Menu -Title 'REMOTE LOG MANAGEMENT' -Items $items
         if ($choice -eq 0) { return }
         Invoke-DevOpsAction {
-            $target = (Read-Host 'SSH alias (Enter to cancel)').Trim()
-            if (-not $target) { return }
-            $options = @{ HostAlias = $target; PrepareAuthentication = $true }
+            $profile = Select-SSHProfile
+            if (-not $profile) { return }
+            $options = @{ HostAlias = $profile.Alias; PrepareAuthentication = $true }
             if ($choice -eq 1) {
                 $operation = 'Get-RemoteLogScan'
             }

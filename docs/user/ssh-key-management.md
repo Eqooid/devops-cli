@@ -60,8 +60,8 @@ repair a pair or prove that the server authorizes it.
 
 First [create an alias](ssh-configuration.md) using
 `IdentityFile ~/.ssh/ubuntu-dev`. You must already be able to authenticate to
-that account with a password or another key. Choose **4 > 4**, enter the alias
-and full `.pub` path, and type exactly `yes` to confirm the remote modification.
+that account with a password or another key. Choose **4 > 4** and select the saved
+profile. Enter the full `.pub` path and type exactly `yes` to confirm the remote modification.
 
 ```powershell
 . ./src/SSH/Key/Install-SSHPublicKey.ps1

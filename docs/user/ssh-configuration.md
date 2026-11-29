@@ -48,7 +48,7 @@ the list function; an empty result can also mean no supported blocks were found.
 
 ## Update
 
-Choose **2 > 3**, enter the alias, then enter only the fields to change. Empty
+Choose **2 > 3**, select the saved profile, then enter only the fields to change. Empty
 fields keep their current values. If every field is empty, the menu reports
 **No changes requested.** The alias itself cannot be renamed through this action.
 
@@ -66,7 +66,7 @@ Existing line endings are retained; update/delete output removes the BOM.
 
 ## Delete
 
-Choose **2 > 4** and enter an alias. The menu previews with `-WhatIf`, then asks
+Choose **2 > 4** and select a saved profile. The menu previews with `-WhatIf`, then asks
 **Delete this alias? (yes/no)**. Only exactly lowercase `yes` performs deletion.
 It removes the whole selected Host block through the next Host declaration,
 including comments within that block. It never deletes a private key, a public

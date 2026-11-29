@@ -31,3 +31,17 @@ function Show-SSHConfigTable {
             Out-String -Width $width | Write-Host
     }
 }
+
+function Select-SSHProfile {
+    $profiles = @(Get-SSHConfig)
+    if (-not $profiles.Count) {
+        Write-DevOpsMessage 'No saved SSH profiles. Create one in SSH Configuration first.' -Level WARN
+        return
+    }
+
+    $selection = Show-Menu -Title 'SELECT SSH PROFILE' -Items @($profiles | ForEach-Object { $_.Alias })
+    if ($selection -isnot [int]) { throw 'Select a listed SSH profile.' }
+    if ($selection -eq 0) { return }
+    if ($selection -lt 1 -or $selection -gt $profiles.Count) { throw 'Select a listed SSH profile.' }
+    return $profiles[$selection - 1]
+}

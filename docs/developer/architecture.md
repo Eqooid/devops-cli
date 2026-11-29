@@ -74,8 +74,10 @@ It rejects redirected/non-console use before changing console state. A short
 poll allows resize repaint without consuming CPU while idle. Long menus scroll;
 above nine items only arrows/Enter select, avoiding ambiguous digit prefixes.
 
-`src/UI/Write-DevOpsUI.ps1` holds headers, severity colors and configuration
-formatting. Menu functions dispatch to existing SSH handlers; UI files contain
+`src/UI/Write-DevOpsUI.ps1` holds headers, severity colors, configuration
+formatting and `Select-SSHProfile`. The selector uses one `Get-SSHConfig`
+snapshot for both the `Show-Menu` labels and the returned profile.
+Menu functions dispatch to existing SSH handlers; UI files contain
 no network, key or config mutation logic. Existing text confirmations remain
 explicit. Action errors display a short message; technical details remain in
 `$Error[0]` in a dot-sourced session, or via `$VerbosePreference = 'Continue'`.
@@ -105,8 +107,8 @@ this menu entry point.
 ## T14 remote system information
 
 Main menu option **5** calls `Invoke-RemoteSystemInfoMenuAction` through
-`Invoke-DevOpsAction`. It prompts for an alias, warns on blank input, trims it,
-and calls `Show-RemoteSystemInfo`, suppressing that function's Boolean result.
+`Invoke-DevOpsAction`. It selects a saved profile and calls
+`Show-RemoteSystemInfo` with its alias, suppressing that function's Boolean result.
 The display function catches retrieval errors and prints a red `[ERROR]` message;
 the action wrapper waits for Enter before the main menu resumes.
 
