@@ -1,5 +1,8 @@
 # User guide
 
+Use main menu **9** for [Process Management](remote-processes.md): quick checks,
+process listing, literal name search, inspection and confirmed SIGTERM.
+
 Use main menu **8** for [Remote Log Management](remote-logs.md), including
 Quick Error Log Scan and individual journal inspection.
 

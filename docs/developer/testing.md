@@ -1,5 +1,13 @@
 # Testing
 
+## T17 verification (2026-11-29)
+
+T17 is **COMPLETE — VERIFIED**. The owner confirmed all Ubuntu manual checks passed on 2026-11-29. Windows PowerShell 5.1 /
+Pester 3.4.0: 15 new Pester checks plus 18 Python worker fixtures passed; 205
+existing isolated checks passed. Recursive discovery remains broken (6 passed,
+16 failed). The earlier agent-run ubuntu-dev connection timed out; subsequent manual acceptance was confirmed by the owner. See the [T17 report](../T17-REMOTE-PROCESS-MANAGEMENT.md)
+for exact commands, scope, safe-stop prerequisites and owner-confirmed Ubuntu acceptance.
+
 ## T16 verification (2026-11-28)
 
 In Windows PowerShell 5.1 and Pester 3.4.0, T16's 22 tests and 183 existing

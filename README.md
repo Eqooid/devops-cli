@@ -5,6 +5,10 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 ## Implemented features
 
+- Process Management (main menu **9**): quick overview, list, literal search,
+  PID inspection and confirmed single-process SIGTERM. See the
+  [process guide](docs/user/remote-processes.md) for permissions and safe-stop prerequisites.
+
 - Remote Log Management (main menu **8**) with a one-connection Quick Error Log
   Scan and bounded journal views, severity filters, and literal search.
 
@@ -78,15 +82,15 @@ and [remote function reference](docs/developer/ssh-module.md#invoke-sshcommand).
 ## Tests and project status
 
 T16 is **COMPLETE — VERIFIED**. The project owner confirmed manual acceptance
-on Ubuntu. T17 Remote Process
-Management is next. See the [T16 report](docs/T16-REMOTE-LOG-MANAGEMENT.md)
+on Ubuntu. T17 Remote Process Management is
+**COMPLETE — VERIFIED** following owner-confirmed Ubuntu manual acceptance on 2026-11-29. See the [T16 report](docs/T16-REMOTE-LOG-MANAGEMENT.md)
 and [Remote Log Management guide](docs/user/remote-logs.md).
 
 T15b is **IMPLEMENTED — PENDING MANUAL ACCEPTANCE**. Its 65 new tests and 118
 existing feature checks pass in isolated processes; full-suite discovery still
 has pre-existing failures. See the [implementation report, exact commands and
 manual checklist](docs/T15b-SSH-AGENT-MANAGEMENT.md) and [roadmap](docs/ROADMAP.md).
-T16 Remote Log Management remains next; T25 remains Quick Deploy.
+T25 remains Quick Deploy. See the [T17 report](docs/T17-REMOTE-PROCESS-MANAGEMENT.md).
 
 ```powershell
 Import-Module Pester -RequiredVersion 3.4.0

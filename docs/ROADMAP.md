@@ -6,8 +6,10 @@
 | T15 | Remote Service Management | Completed; owner manually verified |
 | T15b | SSH Agent Management and shared authentication preparation | Completed; owner accepted |
 | T16 | Remote Log Management | COMPLETE — VERIFIED on Ubuntu by the project owner |
-| T17 | Remote Process Management | Next planned implementation |
+| T17 | Remote Process Management | COMPLETE — VERIFIED; owner confirmed all Ubuntu manual checks on 2026-11-29 |
 | T25 | Automated Deployment Workflow | Future; user-facing name: Quick Deploy |
 
 See the [T15b implementation report](T15b-SSH-AGENT-MANAGEMENT.md) and the
 [T16 implementation report](T16-REMOTE-LOG-MANAGEMENT.md).
+
+See the [T17 implementation and verification report](T17-REMOTE-PROCESS-MANAGEMENT.md).
