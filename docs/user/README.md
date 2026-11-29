@@ -1,5 +1,8 @@
 # User guide
 
+Use main menu **8** for [Remote Log Management](remote-logs.md), including
+Quick Error Log Scan and individual journal inspection.
+
 DevOps CLI provides keyboard-driven numbered menus for working with SSH. SSH lets you connect
 securely to another computer, such as an Ubuntu server. The CLI does not create
 the server or the Ubuntu account.

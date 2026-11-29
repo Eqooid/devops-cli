@@ -5,6 +5,9 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 ## Implemented features
 
+- Remote Log Management (main menu **8**) with a one-connection Quick Error Log
+  Scan and bounded journal views, severity filters, and literal search.
+
 - Optional SSH Agent Management, approved Windows service setup, custom identity
   loading, and shared authentication preparation across interactive SSH features.
 - SSH Quick Setup: one guided command to configure, install, and verify key login.
@@ -73,6 +76,11 @@ and [remote function reference](docs/developer/ssh-module.md#invoke-sshcommand).
 - [Historical SSH installer audit](docs/T09.4-SSH-PUBLIC-KEY-INSTALL.md).
 
 ## Tests and project status
+
+T16 is **COMPLETE — VERIFIED**. The project owner confirmed manual acceptance
+on Ubuntu. T17 Remote Process
+Management is next. See the [T16 report](docs/T16-REMOTE-LOG-MANAGEMENT.md)
+and [Remote Log Management guide](docs/user/remote-logs.md).
 
 T15b is **IMPLEMENTED — PENDING MANUAL ACCEPTANCE**. Its 65 new tests and 118
 existing feature checks pass in isolated processes; full-suite discovery still

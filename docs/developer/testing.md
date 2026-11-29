@@ -1,5 +1,14 @@
 # Testing
 
+## T16 verification (2026-11-28)
+
+In Windows PowerShell 5.1 and Pester 3.4.0, T16's 22 tests and 183 existing
+feature tests passed in isolation. The recursive suite still encounters the
+known discovery failures. See the [T16 report](../T16-REMOTE-LOG-MANAGEMENT.md)
+for exact commands, counts, and the Ubuntu acceptance checklist. On 2026-11-29,
+the project owner confirmed manual acceptance on Ubuntu. T16 is
+**COMPLETE — VERIFIED**.
+
 ## T15b verification (2026-11-28)
 
 **IMPLEMENTED — PENDING MANUAL ACCEPTANCE**. Windows PowerShell 5.1.26100.9818,

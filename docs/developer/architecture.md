@@ -46,6 +46,13 @@ flowchart TD
 
 ## Menu and data flow
 
+T16 loads its collector and menu through the explicit loader. The collector
+builds one bounded, read-only Bash inspection and passes it to
+`Invoke-SSHCommand`. The executor's log options reuse T15b and the existing
+output contract. A separate opt-in PTY path captures framed results while
+displaying native sudo prompt markers. Classification and terminal rendering
+are separate. See the [T16 design](../T16-REMOTE-LOG-MANAGEMENT.md).
+
 T15b adds main menu 7 and `src/SSH/Agent`. SSH menu calls opt in with
 `-PrepareAuthentication`; collectors forward that switch to the executor.
 `Initialize-SSHAuthentication` shares config resolution, live agent checks,

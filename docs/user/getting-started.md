@@ -18,6 +18,7 @@ The main menu displays:
 5. Remote System Information
 6. Remote Service Management
 7. SSH Agent Management
+8. Remote Log Management
 0. Exit
 
 Up/Down Navigate   Enter Select   1-9 Quick select   Esc/0 Exit
@@ -83,6 +84,7 @@ and verified login, follow the authorized-server
 | SSH Key Management | 1 List SSH keys; 2 Generate ED25519 SSH key; 3 Validate SSH key pair; 4 Install public key on Ubuntu; 0 Back |
 | Remote Service Management | 1 List Services; 2 Check Service Status; 3 Start Service; 4 Stop Service; 5 Restart Service; 0 Back |
 | SSH Agent Management | 1 Quick SSH Agent Setup; 2 Check Agent Status; 3 Start SSH Agent; 4 Stop SSH Agent; 5 List Loaded Identities; 6 Add SSH Identity; 7 Remove SSH Identity; 0 Back |
+| [Remote Log Management](remote-logs.md) | 1 Quick Error Log Scan; 2 System; 3 Service; 4 Boot; 5 Kernel; 6 Authentication; 7 Recent Errors; 8 Search; 0 Back |
 
 SSH-dependent menu actions share optional [authentication preparation](ssh-agent-management.md).
 Declining setup/loading preserves normal SSH authentication. Local-only actions

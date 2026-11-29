@@ -1,5 +1,9 @@
 # Troubleshooting
 
+For restricted journal access, missing boot history and bounded searches, see
+[Remote Log Management](remote-logs.md). An authorized sudo retry is available
+when checks identify a journal permission restriction.
+
 For optional agent startup, UAC cancellation, empty/inaccessible state, custom
 identity loading and repeated passphrase prompts, see
 [SSH Agent troubleshooting](ssh-agent-management.md#troubleshooting).

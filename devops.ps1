@@ -63,7 +63,9 @@ $scriptFiles = @(
     (Join-Path $remoteDirectory "Show-RemoteSystemInfo.ps1"),
     (Join-Path $remoteDirectory "Get-RemoteService.ps1"),
     (Join-Path $remoteDirectory "Get-RemoteServiceStatus.ps1"),
-    (Join-Path $remoteDirectory "Invoke-RemoteServiceAction.ps1")
+    (Join-Path $remoteDirectory "Invoke-RemoteServiceAction.ps1"),
+    (Join-Path $remoteDirectory "Get-RemoteLog.ps1"),
+    (Join-Path $remoteDirectory "Show-RemoteLogMenu.ps1")
 )
 
 foreach ($file in $scriptFiles) {
@@ -578,7 +580,8 @@ function Start-DevOpsCLI {
                 'SSH Key Management',
                 'Remote System Information',
                 'Remote Service Management',
-                'SSH Agent Management'
+                'SSH Agent Management',
+                'Remote Log Management'
             ) `
             -Root `
             -Descriptions @(
@@ -588,7 +591,8 @@ function Start-DevOpsCLI {
                 'Manage SSH authentication keys',
                 'View Linux server system information',
                 'Inspect Linux services and their status',
-                'Manage optional SSH authentication caching'
+                'Manage optional SSH authentication caching',
+                'Inspect Ubuntu journals and scan recent errors'
             )
 
         switch ($choice) {
@@ -616,6 +620,9 @@ function Start-DevOpsCLI {
             }
             "7" {
                 Show-SSHAgentMenu
+            }
+            "8" {
+                Show-RemoteLogMenu
             }
             "0" {
                 Write-Host "Goodbye!"

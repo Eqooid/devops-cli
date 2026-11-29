@@ -1,5 +1,13 @@
 # SSH function reference
 
+`Get-RemoteLog -HostAlias <alias>` returns one journal check. Select System,
+Service, Boot, Kernel, Authentication, Errors, or Search using `-Category`.
+`Get-RemoteLogScan -HostAlias <alias>` returns seven checks from a single SSH
+invocation. Both default to batch SSH and accept `-PrepareAuthentication`
+for the interactive T15b workflow. Explicit `-Sudo` requires prior approval
+and a console. The executor's `-LogInspection` and `-LogInspectionSudo`
+options are for this inspection path. See the [T16 result contract](../T16-REMOTE-LOG-MANAGEMENT.md#structured-results-and-limits).
+
 T15b adds the cohesive [agent functions](../../src/SSH/Agent/SSHAgent.ps1):
 
 | Function | Contract |
