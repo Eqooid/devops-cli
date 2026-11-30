@@ -1,5 +1,8 @@
 # User guide
 
+Use main menu **13** for [File Transfer](file-transfer.md) between Windows and
+the selected Ubuntu server.
+
 Use main menu **11** for [Network Diagnostics](network-diagnostics.md) from the
 selected Ubuntu server.
 

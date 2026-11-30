@@ -16,7 +16,9 @@ function Invoke-SSHCommand {
         [switch]$PrepareAuthentication,
 
         [switch]$LogInspection,
-        [switch]$LogInspectionSudo
+        [switch]$LogInspectionSudo,
+
+        [scriptblock]$StreamAction
     )
 
     # Validate the SSH host alias.
@@ -29,10 +31,10 @@ function Invoke-SSHCommand {
     }
 
     # Locate the SSH executable.
-    $sshExecutable = Get-Command ssh.exe -ErrorAction SilentlyContinue
+    $sshExecutable = Get-Command ssh.exe -ErrorAction SilentlyContinue | Select-Object -First 1
 
     if (-not $sshExecutable) {
-        $sshExecutable = Get-Command ssh -ErrorAction SilentlyContinue
+        $sshExecutable = Get-Command ssh -ErrorAction SilentlyContinue | Select-Object -First 1
     }
 
     if (-not $sshExecutable) {
@@ -42,6 +44,9 @@ function Invoke-SSHCommand {
     if ($LogInspectionSudo -and ($BatchMode -or -not $LogInspection)) {
         throw 'Interactive sudo requires log inspection and a terminal.'
     }
+    if ($StreamAction -and ($LogInspection -or $HostAlias -notmatch '\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z' -or $Command -match '["\r\n]')) {
+        throw 'Invalid binary SSH command envelope.'
+    }
     if ($LogInspection -and $HostAlias -notmatch '\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z') {
         throw 'Invalid SSH host alias.'
     }
@@ -50,37 +55,34 @@ function Invoke-SSHCommand {
     }
     if ($PrepareAuthentication -and -not $BatchMode) { Initialize-SSHAuthentication -HostAlias $HostAlias }
 
-    # Create temporary files for command output.
+    $sshArguments = @(
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=5",
+        "-o", "ConnectionAttempts=1"
+    )
+    if ($BatchMode) {
+        $sshArguments += @("-o", "BatchMode=yes")
+    }
+    else {
+        $sshArguments += @("-o", "BatchMode=no")
+    }
+
+    if ($LogInspection -or $StreamAction) {
+        $sshArguments += @('-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
+            '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
+            '-o', 'ControlPath=none', '-e', 'none')
+        if ($LogInspectionSudo) { $sshArguments += '-tt' } else { $sshArguments += '-T' }
+        $sshArguments += '--'
+    }
+    $sshArguments += $HostAlias, $Command
+
+    if ($StreamAction) {
+        return Invoke-SSHStream -Executable $sshExecutable.Source -Arguments $sshArguments -Action $StreamAction
+    }
+
     $outputFile = [System.IO.Path]::GetTempFileName()
     $errorFile = [System.IO.Path]::GetTempFileName()
-
     try {
-        # Build SSH options.
-        $sshArguments = @(
-            "-o", "StrictHostKeyChecking=yes",
-            "-o", "ConnectTimeout=5",
-            "-o", "ConnectionAttempts=1"
-        )
-
-        if ($BatchMode) {
-            $sshArguments += @("-o", "BatchMode=yes")
-        }
-        else {
-            $sshArguments += @("-o", "BatchMode=no")
-        }
-
-        if ($LogInspection) {
-            $sshArguments += @('-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
-                '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
-                '-o', 'ControlPath=none', '-e', 'none')
-            if ($LogInspectionSudo) { $sshArguments += '-tt' } else { $sshArguments += '-T' }
-        }
-        $sshArguments += @(
-            $(if ($LogInspection) { '--' }),
-            $HostAlias,
-            $Command
-        )
-
         # Execute SSH with terminal access for passphrase prompts.
         # Output and errors are captured in temporary files.
         if ($LogInspectionSudo) {
@@ -117,6 +119,46 @@ function Invoke-SSHCommand {
         # Remove temporary output files.
         Remove-Item $outputFile -Force -ErrorAction SilentlyContinue
         Remove-Item $errorFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-SSHStream {
+    param([string]$Executable, [string[]]$Arguments, [scriptblock]$Action)
+
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = $Executable
+    $start.Arguments = (@($Arguments | ForEach-Object {
+        if (-not $_ -or $_ -match '\s') { '"' + $_ + '"' }
+        else { $_ }
+    }) -join ' ')
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    # Keep terminal diagnostics and native authentication prompts visible.
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $stdin = $process.StandardInput.BaseStream
+        $stdout = $process.StandardOutput.BaseStream
+        $streamFailed = $false
+        try { & $Action $stdin $stdout }
+        catch { $streamFailed = $true }
+        finally {
+            try { $stdin.Dispose() }
+            catch { $streamFailed = $true }
+        }
+        $drain = $stdout.CopyToAsync([IO.Stream]::Null)
+        if (-not $process.WaitForExit(5000)) {
+            return [pscustomobject]@{ ExitCode = $null; StreamFailed = $true }
+        }
+        try {
+            if (-not $drain.Wait(1000)) { $streamFailed = $true }
+        }
+        catch { $streamFailed = $true }
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; StreamFailed = $streamFailed }
+    }
+    finally {
+        if (-not $process.HasExited) { $process.Kill() }
+        $process.Dispose()
     }
 }
 

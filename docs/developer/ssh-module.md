@@ -47,6 +47,51 @@ All CRUD functions use `Join-Path $HOME '.ssh'` and file `config`; they expose n
 `Invoke-SSHCommand` tries `Get-Command ssh.exe` then `Get-Command ssh` without
 that type filter.
 
+## Invoke-RemoteFileTransfer
+
+Use the alias of an already-selected profile. Quick Deploy can call the same
+operation as the menu. The operation has no prompts for paths or overwrite
+decisions. Batch SSH is the default. `-PrepareAuthentication` opts into the
+shared interactive authentication flow. An explicit `-BatchMode` takes
+precedence over it.
+
+```powershell
+. .\devops.ps1
+$transfer = @{
+    HostAlias = $profile.Alias
+    Direction = 'Upload'
+    Source = 'C:\Build Output\release.zip'
+    Destination = '/home/alice/releases/release.zip'
+    OverwritePolicy = 'FailIfExists'
+    BatchMode = $true
+}
+$result = Invoke-RemoteFileTransfer @transfer
+```
+
+Use `Download` to reverse direction and `Replace` to authorize replacement.
+The result includes `HostAlias`, `Direction`, `Source`, `Destination`,
+`OverwritePolicy`, `Success`, `Status`, `Code`, `ExitCode`, `CleanupStatus`,
+`TemporaryPath` and `PublicationUnconfirmed`. Inspect `Success` before using the
+published file. `Status` distinguishes `ValidationFailure`, `Cancelled`,
+`DestinationConflict`, `TransportFailure`, `TransferFailure`,
+`PublicationFailure` and `Success`. `ExitCode` is the native SSH exit code when
+available. A valid remote validation or publication status can accompany exit
+code zero because the worker completed its protocol.
+
+`Invoke-SSHCommand` shares alias, host-key and authentication handling with
+the other SSH features. Its streaming branch uses `-T` and `-e none` and
+keeps native authentication diagnostics on the terminal. Only a fixed
+command and Base64-encoded worker and request enter the remote shell. The
+worker receives the Ubuntu path as data and uses filesystem calls. Upload
+publication requires the client to request it after the worker acknowledges
+staged bytes. Downloads publish only after the client receives all declared
+bytes and the native process finishes successfully.
+
+When `PublicationUnconfirmed` is true, inspect the remote destination before
+retrying. When `TemporaryPath` is populated, it points to the Windows staging
+file or Ubuntu staging directory that could remain. Published files can
+coexist with a cleanup issue. See the [user guide](../user/file-transfer.md).
+
 ## New-SSHConfig
 
 Source: [Config/New-SSHConfig.ps1](../../src/SSH/Config/New-SSHConfig.ps1).

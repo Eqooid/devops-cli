@@ -22,14 +22,15 @@ The main menu displays:
 9. Process Management
 10. Server Health
 11. Network Diagnostics
+12. Server Security Audit
+13. File Transfer
 0. Exit
 
-Up/Down Navigate   Enter Select   1-9 Quick select   Esc/0 Exit
+Up/Down Navigate   Enter Select   Esc/0 Exit
 ```
 
-Press **1-9** to select those main menu entries immediately, or use **Up/Down**
-(wrapping) and **Enter**. Use arrows and Enter for **10 — Server Health** and
-**11 — Network Diagnostics**.
+Use **Up/Down** (wrapping) and **Enter** in the main menu. Submenus and the
+profile picker show numeric shortcuts when they have up to nine choices.
 Each action finishes with **Press Enter to
 continue**. Invalid keys and out-of-range numbers are ignored.
 Menus repaint on selection changes and terminal resize. **Esc** or **0** returns; at the main menu either exits. Text fields and confirmations still require Enter.
@@ -56,8 +57,8 @@ establish that console rendering or physical keyboard behavior works.
 
 1. Run `.\devops.ps1`. Press Up at the first choice and Down at the last;
    verify wrapping. Select each submenu with Enter, then return with Esc and 0.
-2. Press 2 without Enter. Verify configuration opens immediately. Press 9 and
-   letters; verify they do nothing. Press 1 to list existing configurations.
+2. Open SSH Configuration with arrows and Enter. Press 9 and letters in the
+   submenu and verify they do nothing. Press 1 to list existing configurations.
    Check all five fields at 100 and 60 columns, including long identity paths.
 3. Resize while a menu is open; verify repaint, readable controls and no
    scrolling/flicker while idle. Try a 25x12 window, then below the minimum;

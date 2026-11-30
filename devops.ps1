@@ -73,7 +73,9 @@ $scriptFiles = @(
     (Join-Path $remoteDirectory "Get-RemoteNetworkDiagnostics.ps1"),
     (Join-Path $remoteDirectory "Show-RemoteNetworkDiagnosticsMenu.ps1"),
     (Join-Path $remoteDirectory "Get-RemoteServerSecurity.ps1"),
-    (Join-Path $remoteDirectory "Show-RemoteServerSecurityMenu.ps1")
+    (Join-Path $remoteDirectory "Show-RemoteServerSecurityMenu.ps1"),
+    (Join-Path $remoteDirectory "Invoke-RemoteFileTransfer.ps1"),
+    (Join-Path $remoteDirectory "Show-RemoteFileTransferMenu.ps1")
 )
 
 foreach ($file in $scriptFiles) {
@@ -585,7 +587,8 @@ function Start-DevOpsCLI {
                 'Process Management',
                 'Server Health',
                 'Network Diagnostics',
-                'Server Security Audit'
+                'Server Security Audit',
+                'File Transfer'
             ) `
             -Root `
             -Descriptions @(
@@ -600,7 +603,8 @@ function Start-DevOpsCLI {
                 'Inspect processes and gracefully stop one PID',
                 'Check CPU, memory, storage, and inodes',
                 'Inspect routes, name resolution, TCP, and listeners',
-                'Review firewall, SSH, listeners, and deployment permissions'
+                'Review firewall, SSH, listeners, and deployment permissions',
+                'Upload or download one file'
             )
 
         switch ($choice) {
@@ -643,6 +647,9 @@ function Start-DevOpsCLI {
             }
             "12" {
                 Show-RemoteServerSecurityMenu
+            }
+            "13" {
+                Show-RemoteFileTransferMenu
             }
             "0" {
                 Write-Host "Goodbye!"

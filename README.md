@@ -5,6 +5,10 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 ## Implemented features
 
+- File Transfer (main menu **13**) uploads or downloads one file through a saved
+  SSH profile. Quick File Transfer guides both directions.
+  [File Transfer guide](docs/user/file-transfer.md)
+
 - Network Diagnostics (main menu **11**) shows Ubuntu interfaces, routes, system
   hostname resolution, single-endpoint TCP reachability, and local listeners.
   [Network Diagnostics guide](docs/user/network-diagnostics.md)
@@ -78,7 +82,7 @@ Choose **1** for [SSH Quick Setup](docs/user/ssh-quick-setup.md), or run:
 For individual actions, choose **4 > 2** to generate a key, **2 > 2** to create
 an alias, and **4 > 4** to install its public key. Choose **3 > 2** to connect.
 Use **Up/Down** and **Enter**, or press an offered **1-9** shortcut without Enter.
-Use arrows and Enter for **10 — Server Health** and **11 — Network Diagnostics**.
+Use arrows and Enter to select an entry in the main menu.
 **Esc** and **0** return from submenus; the main menu uses
 **0** to exit. The connection test checks TCP only; it does not verify login.
 Choose **5**, select a saved SSH profile, and press Enter after the system information

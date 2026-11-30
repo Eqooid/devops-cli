@@ -1,5 +1,55 @@
 # Testing
 
+## T22 File Transfer verification
+
+On 2026-12-01, the project owner confirmed live Ubuntu acceptance. Upload and
+download succeeded, SHA-256 hashes matched, and declining an overwrite
+preserved the original destination. See the [live acceptance procedure](../user/file-transfer.md#live-acceptance).
+An independent run through `Start-DevOpsCLI` over SSH to `ubuntu-dev` also
+passed all three checks with scripted menu input and disposable files.
+
+Run the focused suites in separate Windows PowerShell 5.1 processes with Pester
+3.4.0. T22 passed 14 checks and the five existing suites passed 91 checks, with
+zero failures and skips. They cover menu routing, selection and authentication
+regressions, literal paths, overwrite refusal, ownership and cleanup, and
+Windows publication. Windows OpenSSH 9.5p2 accepted the transfer options.
+
+```powershell
+foreach ($suite in @(
+    'SSH/Remote/RemoteFileTransfer.Tests.ps1'
+    'UI/Menu.Tests.ps1'
+    'SSH/Agent/SSHAuthentication.Integration.Tests.ps1'
+    'SSH/Remote/RemoteLog.Tests.ps1'
+    'SSH/Remote/RemoteServerSecurity.Tests.ps1'
+    'SSH/Config'
+)) {
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
+    if ($LASTEXITCODE) { throw "Suite failed: $suite" }
+}
+wsl.exe -d Ubuntu --exec python3 -B tests/SSH/Remote/RemoteFileTransferWorker.Tests.py src/SSH/Remote/RemoteFileTransfer.py
+```
+
+The optional Windows-to-WSL fixture passed through `Start-DevOpsCLI`, routing
+Quick upload and individual Download and Upload actions. It substitutes WSL
+for the SSH executable boundary. All three SHA-256 hashes matched and the
+declined replacement preserved the Ubuntu destination. The seven Python
+worker fixtures passed on WSL Ubuntu. They cover upload
+interruption, a destination appearing before publication, cleanup and Ubuntu
+filesystem error results. In a shell with WSL access, run the optional fixture
+alongside the isolated T22 suite:
+
+```powershell
+$env:DEVOPS_T22_WSL = '1'
+try {
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command 'Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Remote/RemoteFileTransfer.Tests.ps1 -EnableExit'
+}
+finally { Remove-Item Env:DEVOPS_T22_WSL }
+```
+
+The recursive run returned 6 passed and 19 failed before T22. With T22 it
+returned 6 passed and 20 failed, adding a discovery failure for the new suite
+after Pester's existing state error. See [the recursive command](#pester-340-commands).
+
 ## T20 verification (2026-11-30)
 
 The project owner confirmed manual acceptance of the implemented audit
