@@ -67,7 +67,9 @@ $scriptFiles = @(
     (Join-Path $remoteDirectory "Get-RemoteLog.ps1"),
     (Join-Path $remoteDirectory "Show-RemoteLogMenu.ps1"),
     (Join-Path $remoteDirectory "Get-RemoteProcess.ps1"),
-    (Join-Path $remoteDirectory "Show-RemoteProcessMenu.ps1")
+    (Join-Path $remoteDirectory "Show-RemoteProcessMenu.ps1"),
+    (Join-Path $remoteDirectory "Get-RemoteServerHealth.ps1"),
+    (Join-Path $remoteDirectory "Show-RemoteServerHealthMenu.ps1")
 )
 
 foreach ($file in $scriptFiles) {
@@ -576,7 +578,8 @@ function Start-DevOpsCLI {
                 'Remote Service Management',
                 'SSH Agent Management',
                 'Remote Log Management',
-                'Process Management'
+                'Process Management',
+                'Server Health'
             ) `
             -Root `
             -Descriptions @(
@@ -588,7 +591,8 @@ function Start-DevOpsCLI {
                 'Inspect Linux services and their status',
                 'Manage optional SSH authentication caching',
                 'Inspect Ubuntu journals and scan recent errors',
-                'Inspect processes and gracefully stop one PID'
+                'Inspect processes and gracefully stop one PID',
+                'Check CPU, memory, storage, and inodes'
             )
 
         switch ($choice) {
@@ -622,6 +626,9 @@ function Start-DevOpsCLI {
             }
             "9" {
                 Show-RemoteProcessMenu
+            }
+            "10" {
+                Show-RemoteServerHealthMenu
             }
             "0" {
                 Write-Host "Goodbye!"

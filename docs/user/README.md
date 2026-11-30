@@ -1,5 +1,8 @@
 # User guide
 
+Use main menu **10** for [Server Health](server-health.md). It collects
+on-demand CPU, memory, and filesystem measurements from Ubuntu.
+
 Use main menu **9** for [Process Management](remote-processes.md): quick checks,
 process listing, literal name search, inspection and confirmed SIGTERM.
 

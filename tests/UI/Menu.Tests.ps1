@@ -78,6 +78,12 @@ Describe 'Menu key mapping' {
         (Resolve-MenuKey (New-TestMenuKey Enter) 10 9).Choice | Should Be 10
         (Resolve-MenuKey (New-TestMenuKey D0 '0') 10 9).Choice | Should Be 0
     }
+    It 'keeps main menu shortcuts with ten entries and selects item 10 with arrows' {
+        (Resolve-MenuKey (New-TestMenuKey D9 '9') 10 0 -Root).Choice | Should Be 9
+        $last = Resolve-MenuKey (New-TestMenuKey UpArrow) 10 0 -Root
+        (Resolve-MenuKey (New-TestMenuKey Enter) 10 $last.Index -Root).Choice | Should Be 10
+        (Resolve-MenuKey (New-TestMenuKey D0 '0') 10 $last.Index -Root).Choice | Should Be 0
+    }
 }
 
 Describe 'Menu integration' {

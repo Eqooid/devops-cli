@@ -1,5 +1,5 @@
 function Resolve-MenuKey {
-    param([ConsoleKeyInfo]$Key, [int]$Count, [int]$Index = 0)
+    param([ConsoleKeyInfo]$Key, [int]$Count, [int]$Index = 0, [switch]$Root)
 
     $choice = -1
     if ($Count -le 0) { return [pscustomobject]@{ Index = 0; Choice = 0 } }
@@ -8,7 +8,7 @@ function Resolve-MenuKey {
     elseif ($Key.Key -eq [ConsoleKey]::DownArrow) { $Index = ($Index + 1) % $Count }
     elseif ($Key.Key -eq [ConsoleKey]::Enter) { $choice = $Index + 1 }
     elseif ($Key.Key -eq [ConsoleKey]::Escape -or $Key.KeyChar -eq '0') { $choice = 0 }
-    elseif ($Count -le 9 -and [string]$Key.KeyChar -cmatch '^[1-9]$') {
+    elseif (($Root -or $Count -le 9) -and [string]$Key.KeyChar -cmatch '^[1-9]$') {
         $number = [int]::Parse([string]$Key.KeyChar)
         if ($number -le $Count) { $choice = $number }
     }
@@ -56,6 +56,7 @@ function Show-Menu {
                 if ($Root) { $back = 'Exit' }
                 $lines += @('', " Up/Down | Enter | $($index + 1)/$($Items.Count)", " Esc/0 $back")
                 if ($Items.Count -le 9) { $lines[-1] += ' | 1-9 Select' }
+                elseif ($Root) { $lines[-1] += ' | 1-9 Select | 10+ Up/Down + Enter' }
                 else { $lines[-1] += ' | Arrows only' }
                 for ($row = 0; $row -lt $height - 1; $row++) {
                     $line = ''
@@ -74,7 +75,7 @@ function Show-Menu {
             }
             # Poll only for keys/resizes; there is no animation or periodic repaint.
             if (-not [Console]::KeyAvailable) { Start-Sleep -Milliseconds 40; continue }
-            $state = Resolve-MenuKey -Key ([Console]::ReadKey($true)) -Count $Items.Count -Index $index
+            $state = Resolve-MenuKey -Key ([Console]::ReadKey($true)) -Count $Items.Count -Index $index -Root:$Root
             if ($state.Choice -ge 0) { return $state.Choice }
             $redraw = $state.Index -ne $index
             $index = $state.Index

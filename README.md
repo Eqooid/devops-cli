@@ -5,6 +5,10 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 ## Implemented features
 
+- Server Health (main menu **10**): on-demand Ubuntu identity, CPU utilization
+  and load, RAM and swap, filesystem space, and inodes. See the
+  [Server Health guide](docs/user/server-health.md).
+
 - Process Management (main menu **9**): quick overview, list, literal search,
   PID inspection and confirmed single-process SIGTERM. See the
   [process guide](docs/user/remote-processes.md) for permissions and safe-stop prerequisites.
@@ -64,7 +68,8 @@ Choose **1** for [SSH Quick Setup](docs/user/ssh-quick-setup.md), or run:
 
 For individual actions, choose **4 > 2** to generate a key, **2 > 2** to create
 an alias, and **4 > 4** to install its public key. Choose **3 > 2** to connect.
-Use **Up/Down** and **Enter**, or press **1-9** without Enter. **Esc** and **0** return from submenus; the main menu uses
+Use **Up/Down** and **Enter**, or press an offered **1-9** shortcut without Enter.
+Use arrows and Enter for **10 — Server Health**. **Esc** and **0** return from submenus; the main menu uses
 **0** to exit. The connection test checks TCP only; it does not verify login.
 Choose **5**, select a saved SSH profile, and press Enter after the system information
 display to return to the main menu. See the [remote system information guide](docs/user/getting-started.md#remote-system-information-t14)

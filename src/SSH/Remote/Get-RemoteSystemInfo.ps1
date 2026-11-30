@@ -1,3 +1,12 @@
+function Get-RemoteSystemFactsScript {
+    @'
+system_hostname() { hostname; }
+system_os() { . /etc/os-release && printf '%s' "$PRETTY_NAME"; }
+system_uptime() { uptime -p; }
+system_cpu_count() { nproc; }
+'@
+}
+
 function Get-RemoteSystemInfo {
     [CmdletBinding()]
     param(
@@ -9,17 +18,17 @@ function Get-RemoteSystemInfo {
 
     # Build the Linux script.
     # Use a literal here-string to preserve Bash variables.
-    $linuxScript = @'
+    $linuxScript = (Get-RemoteSystemFactsScript) + "`n" + @'
 set -e
 
-printf 'HOSTNAME=%s\n' "$(hostname)"
+printf 'HOSTNAME=%s\n' "$(system_hostname)"
 
-. /etc/os-release
-printf 'OS=%s\n' "$PRETTY_NAME"
+os_name=$(system_os)
+printf 'OS=%s\n' "$os_name"
 
 printf 'KERNEL=%s\n' "$(uname -r)"
 printf 'ARCH=%s\n' "$(uname -m)"
-printf 'CPU_COUNT=%s\n' "$(nproc)"
+printf 'CPU_COUNT=%s\n' "$(system_cpu_count)"
 
 free -b | awk '/^Mem:/ {
     printf "MEM_TOTAL=%s\n", $2
@@ -33,7 +42,7 @@ df -P -k / | awk 'NR==2 {
     printf "DISK_PERCENT=%s\n", $5
 }'
 
-printf 'UPTIME=%s\n' "$(uptime -p)"
+printf 'UPTIME=%s\n' "$(system_uptime)"
 '@
 
 	# Normalize Windows CRLF and old Mac CR to Unix LF.

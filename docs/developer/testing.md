@@ -1,5 +1,32 @@
 # Testing
 
+## T18 verification
+
+T18 is **COMPLETE — VERIFIED**. The project owner confirmed manual
+verification on 2026-11-30.
+
+Windows PowerShell 5.1 and Pester 3.4.0 passed 9 focused T18 checks and 230
+existing isolated checks. The focused suite runs 6 additional Python worker
+fixtures for Linux counter parsing, zero and missing swap, mount paths with
+spaces, filesystem capacity, and inode reporting.
+
+The recursive run reported 6 passed and 17 failed, compared with 6 passed and
+16 failed on the untouched branch. The only added discovery failure is the
+T18 test file, which passes when run in its own process.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Remote/RemoteServerHealth.Tests.ps1 -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
+python tests/SSH/Remote/RemoteServerHealthWorker.Tests.py src/SSH/Remote/RemoteServerHealth.py
+```
+
+Local WSL Ubuntu ran the same Bash and Python payloads and returned usable
+results for all four actions through the Windows console menus. The harness
+substituted WSL for the SSH transport and used two fixture profiles. It
+verified arrow and numeric profile selection, cancellation, and an empty list
+without dispatch. T14's identity and logical CPU count matched Quick Health
+Check. Two earlier agent-run TCP probes to `ubuntu-dev` timed out. The project
+owner subsequently confirmed manual verification.
+
 ## T17 verification (2026-11-29)
 
 T17 is **COMPLETE — VERIFIED**. The owner confirmed all Ubuntu manual checks passed on 2026-11-29. Windows PowerShell 5.1 /
