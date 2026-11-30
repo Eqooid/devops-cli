@@ -3,6 +3,9 @@
 Use main menu **11** for [Network Diagnostics](network-diagnostics.md) from the
 selected Ubuntu server.
 
+Use main menu **12** for the
+[Server Security Audit](server-security-audit.md).
+
 Use main menu **10** for [Server Health](server-health.md). It collects
 on-demand CPU, memory, and filesystem measurements from Ubuntu.
 

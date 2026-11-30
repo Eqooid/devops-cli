@@ -1,5 +1,59 @@
 # Testing
 
+## T20 verification (2026-11-30)
+
+The project owner confirmed manual acceptance of the implemented audit
+actions after the sudo retry was added on 2026-11-30.
+The listener inventory action reports `UNAVAILABLE` pending a
+port-independent mode in the T19 collector.
+
+Windows PowerShell 5.1.26100.9818 and Pester 3.4.0 passed the following
+isolated suites. Every row has zero failures and zero skips.
+
+| Suite under `tests/` | Passed |
+| --- | ---: |
+| SSH/Remote/RemoteServerSecurity.Tests.ps1 | 10 |
+| SSH/Remote/RemoteLog.Tests.ps1 | 23 |
+| SSH/Remote/RemoteServerHealth.Tests.ps1 | 9 |
+| SSH/Remote/RemoteProcess.Tests.ps1 | 15 |
+| SSH/Remote/RemoteServiceAction.Tests.ps1 | 11 |
+| SSH/Agent/SSHAuthentication.Integration.Tests.ps1 | 20 |
+| SSH/Agent/SSHAgent.Tests.ps1 | 47 |
+| SSH/Config | 14 |
+| SSH/Setup/SSHQuickSetup.Tests.ps1 | 32 |
+| SSH/Key/SSHKey.Tests.ps1 | 19 |
+| SSH/InstallPublicKey.Tests.ps1 | 25 |
+| UI/Menu.Tests.ps1 | 24 |
+
+From the repository root, substitute each suite table value for `$suite`.
+The recursive command produced 6 passed and 17 failed on the clean starting
+tree and 6 passed and 18 failed on the T20 feature branch. The additional
+discovery failure occurs when the T20 file is reached after Pester's known
+state error. The legacy imports also still fail. The isolated T20 suite passed, as did nine
+Python worker fixtures. All 53 PowerShell scripts parsed.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
+python tests/SSH/Remote/RemoteServerSecurityWorker.Tests.py src/SSH/Remote/RemoteServerSecurity.py
+& 'C:/Program Files/Git/bin/bash.exe' -n src/SSH/Remote/RemoteLogInspection.sh
+git diff --check
+```
+
+The earlier agent-run `Test-SSHConnection -Alias ubuntu-dev -TimeoutSeconds 5`
+probe timed out. The project owner's later manual acceptance is recorded above.
+The local smoke test substituted `wsl.exe -d Ubuntu --exec bash -c $Command`
+at the SSH boundary and ran the payloads from all five action selections,
+using `/tmp` as the known directory. The identity and directory checks
+passed. The journal query observed zero matching SSH failures in its
+verified scope. UFW and sshd tooling were unavailable on WSL, and the
+listener action reported its dependency gap. The combined result was
+`PARTIAL`. The Pester menu test exercised all five routes through
+`Start-DevOpsCLI`, profile selection, cancellation and empty profiles.
+The follow-up fixtures cover approving and declining sudo, retrying only the
+eligible reads on the selected alias, keeping the initial report visible, and
+running the fixed firewall command through the existing sudo prompt transport.
+
 ## T19 verification
 
 T19 is **COMPLETE — VERIFIED**. The project owner confirmed manual verification.

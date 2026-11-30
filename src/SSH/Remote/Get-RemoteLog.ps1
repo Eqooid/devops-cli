@@ -130,18 +130,22 @@ function Get-RemoteSSHJournalMatches {
 
 function Invoke-RemoteLogInspection {
     param([string]$HostAlias, [string[]]$Commands, [int]$Sample, [switch]$Sudo,
-        [switch]$PrepareAuthentication)
+        [switch]$PrepareAuthentication, [switch]$WithoutJournalWorker)
     $frames = @{}
     $failure = $null
     try {
-        $settings = @("sample_limit=$($Sample + 1)")
-        if ($Sudo) {
-            $settings += 'privileged=yes', 'query_timeout=45s',
-                'journal_command=(sudo -p DEVOPS_SUDO_PASSWORD: -- /usr/bin/journalctl)'
+        $scriptParts = @()
+        if (-not $WithoutJournalWorker) {
+            $scriptParts += "sample_limit=$($Sample + 1)"
+            if ($Sudo) {
+                $scriptParts += 'privileged=yes', 'query_timeout=45s',
+                    'journal_command=(sudo -p DEVOPS_SUDO_PASSWORD: -- /usr/bin/journalctl)'
+            }
+            else { $scriptParts += 'privileged=no', 'query_timeout=10s', 'journal_command=(journalctl)' }
+            $scriptParts += Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'RemoteLogInspection.sh')
         }
-        else { $settings += 'privileged=no', 'query_timeout=10s', 'journal_command=(journalctl)' }
-        $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'RemoteLogInspection.sh')
-        $scriptText = (($settings + $source + $Commands + "printf '\nDEVOPS_LOG_END\n'") -join "`n").Replace("`r", '')
+        elseif ($Sudo) { $scriptParts += 'stty -echo 2>/dev/null || exit 70' }
+        $scriptText = (($scriptParts + $Commands + "printf '\nDEVOPS_LOG_END\n'") -join "`n").Replace("`r", '')
         $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($scriptText))
         # Source the decoded code from its own descriptor, leaving SSH stdin free.
         $command = "timeout --foreground --kill-after=3s 120s bash -c 'source <(printf %s $encoded | base64 -d)'"

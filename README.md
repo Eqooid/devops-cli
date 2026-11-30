@@ -9,6 +9,11 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
   hostname resolution, single-endpoint TCP reachability, and local listeners.
   [Network Diagnostics guide](docs/user/network-diagnostics.md)
 
+- Server Security Audit (main menu **12**): combined and
+  individual read-only checks for UFW, SSH and deployment permissions.
+  Listener inventory requires a port-independent collector.
+  [Server Security Audit guide](docs/user/server-security-audit.md)
+
 - Server Health (main menu **10**): on-demand Ubuntu identity, CPU utilization
   and load, RAM and swap, filesystem space, and inodes. See the
   [Server Health guide](docs/user/server-health.md).

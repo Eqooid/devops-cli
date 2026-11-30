@@ -10,6 +10,7 @@
 | T17b | Shared saved SSH profile selector | COMPLETE — VERIFIED with console fixtures and read-only `ubuntu-dev` checks |
 | T18 | [Server Health Monitoring](user/server-health.md) | COMPLETE — VERIFIED by the project owner on 2026-11-30 |
 | T19 | [Network Diagnostics](user/network-diagnostics.md) | COMPLETE — VERIFIED by the project owner |
+| T20 | [Server Security Audit](user/server-security-audit.md) | Implemented checks and sudo retry manually verified by the project owner on 2026-11-30; listener inventory requires a port-independent mode in the T19 collector |
 | T25 | Automated Deployment Workflow | Future; user-facing name: Quick Deploy |
 
 See the [T15b implementation report](T15b-SSH-AGENT-MANAGEMENT.md) and the
