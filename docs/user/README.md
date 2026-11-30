@@ -1,5 +1,8 @@
 # User guide
 
+Use main menu **11** on the T20 branch for the
+[Server Security Audit](server-security-audit.md).
+
 Use main menu **10** for [Server Health](server-health.md). It collects
 on-demand CPU, memory, and filesystem measurements from Ubuntu.
 

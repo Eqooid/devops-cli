@@ -9,6 +9,7 @@
 | T17 | Remote Process Management | COMPLETE — VERIFIED; owner confirmed all Ubuntu manual checks on 2026-11-29 |
 | T17b | Shared saved SSH profile selector | COMPLETE — VERIFIED with console fixtures and read-only `ubuntu-dev` checks |
 | T18 | [Server Health Monitoring](user/server-health.md) | COMPLETE — VERIFIED by the project owner on 2026-11-30 |
+| T20 | [Server Security Audit](user/server-security-audit.md) | Implemented checks and sudo retry manually verified by the project owner on 2026-11-30; listener inventory still depends on T19 integration |
 | T25 | Automated Deployment Workflow | Future; user-facing name: Quick Deploy |
 
 See the [T15b implementation report](T15b-SSH-AGENT-MANAGEMENT.md) and the
