@@ -1,5 +1,33 @@
 # Testing
 
+## T19 verification
+
+T19 is **COMPLETE — VERIFIED**. The project owner confirmed manual verification.
+
+Windows PowerShell 5.1 and Pester 3.4.0 passed 8 focused T19 checks and 239
+existing isolated checks. The focused suite runs 7 Python fixtures for route
+and listener parsing, resolver and TCP outcomes, partial collection, and
+missing or restricted tools.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Remote/RemoteNetworkDiagnostics.Tests.ps1 -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
+python tests/SSH/Remote/RemoteNetworkDiagnosticsWorker.Tests.py src/SSH/Remote/RemoteNetworkDiagnostics.py
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
+```
+
+The recursive run reported 6 passed and 18 failed, compared with 6 passed
+and 17 failed on the unchanged branch. The extra discovery failure names the
+new T19 suite, which passes in its own process. Two earlier agent-run TCP
+probes to the saved `ubuntu-dev` profile timed out. The project owner
+subsequently confirmed manual verification.
+
+The Windows console harness ran all five actions against the real T19 payload
+in local WSL Ubuntu with two fixture profiles and temporary loopback listeners.
+It checked Quick with and without an endpoint, successful hostname resolution,
+IPv6 TCP connectivity, both listener families, and profile cancellation and
+empty-profile handling without dispatch. A separate loopback run observed a
+refused connection and a verified listener snapshot with no match.
+
 ## T18 verification
 
 T18 is **COMPLETE — VERIFIED**. The project owner confirmed manual

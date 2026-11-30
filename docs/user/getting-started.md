@@ -21,13 +21,15 @@ The main menu displays:
 8. Remote Log Management
 9. Process Management
 10. Server Health
+11. Network Diagnostics
 0. Exit
 
 Up/Down Navigate   Enter Select   1-9 Quick select   Esc/0 Exit
 ```
 
 Press **1-9** to select those main menu entries immediately, or use **Up/Down**
-(wrapping) and **Enter**. Use arrows and Enter for **10 — Server Health**.
+(wrapping) and **Enter**. Use arrows and Enter for **10 — Server Health** and
+**11 — Network Diagnostics**.
 Each action finishes with **Press Enter to
 continue**. Invalid keys and out-of-range numbers are ignored.
 Menus repaint on selection changes and terminal resize. **Esc** or **0** returns; at the main menu either exits. Text fields and confirmations still require Enter.
@@ -92,6 +94,7 @@ and verified login, follow the authorized-server
 | SSH Agent Management | 1 Quick SSH Agent Setup; 2 Check Agent Status; 3 Start SSH Agent; 4 Stop SSH Agent; 5 List Loaded Identities; 6 Add SSH Identity; 7 Remove SSH Identity; 0 Back |
 | [Remote Log Management](remote-logs.md) | 1 Quick Error Log Scan; 2 System; 3 Service; 4 Boot; 5 Kernel; 6 Authentication; 7 Recent Errors; 8 Search; 0 Back |
 | [Server Health](server-health.md) | 1 Quick Health Check; 2 CPU & Load; 3 Memory & Swap; 4 Storage & Inodes; 0 Back |
+| [Network Diagnostics](network-diagnostics.md) | 1 Quick Network Check; 2 Interfaces & Routes; 3 DNS Lookup; 4 Check TCP Connectivity; 5 Check Listening Ports; 0 Back |
 
 SSH-dependent menu actions share optional [authentication preparation](ssh-agent-management.md).
 Declining setup/loading preserves normal SSH authentication. Local-only actions

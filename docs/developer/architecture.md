@@ -73,7 +73,7 @@ visibility in finally, and drains pending keys before text prompts resume.
 It rejects redirected/non-console use before changing console state. A short
 poll allows resize repaint without consuming CPU while idle. Long menus scroll.
 The main menu retains digits 1–9 for its first nine entries and uses arrows and
-Enter for Server Health at 10. Submenus and the profile picker use arrows and
+Enter for Server Health at 10 and Network Diagnostics at 11. Submenus and the profile picker use arrows and
 Enter when they exceed nine choices.
 
 `src/UI/Write-DevOpsUI.ps1` holds headers, severity colors, configuration
