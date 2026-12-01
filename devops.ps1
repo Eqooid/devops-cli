@@ -75,7 +75,9 @@ $scriptFiles = @(
     (Join-Path $remoteDirectory "Get-RemoteServerSecurity.ps1"),
     (Join-Path $remoteDirectory "Show-RemoteServerSecurityMenu.ps1"),
     (Join-Path $remoteDirectory "Invoke-RemoteFileTransfer.ps1"),
-    (Join-Path $remoteDirectory "Show-RemoteFileTransferMenu.ps1")
+    (Join-Path $remoteDirectory "Show-RemoteFileTransferMenu.ps1"),
+    (Join-Path $remoteDirectory "Get-RemoteDocker.ps1"),
+    (Join-Path $remoteDirectory "Show-RemoteDockerMenu.ps1")
 )
 
 foreach ($file in $scriptFiles) {
@@ -588,7 +590,8 @@ function Start-DevOpsCLI {
                 'Server Health',
                 'Network Diagnostics',
                 'Server Security Audit',
-                'File Transfer'
+                'File Transfer',
+                'Docker Management'
             ) `
             -Root `
             -Descriptions @(
@@ -604,7 +607,8 @@ function Start-DevOpsCLI {
                 'Check CPU, memory, storage, and inodes',
                 'Inspect routes, name resolution, TCP, and listeners',
                 'Review firewall, SSH, listeners, and deployment permissions',
-                'Upload or download one file'
+                'Upload or download one file',
+                'Check Docker, Compose, and containers'
             )
 
         switch ($choice) {
@@ -650,6 +654,9 @@ function Start-DevOpsCLI {
             }
             "13" {
                 Show-RemoteFileTransferMenu
+            }
+            "14" {
+                Show-RemoteDockerMenu
             }
             "0" {
                 Write-Host "Goodbye!"

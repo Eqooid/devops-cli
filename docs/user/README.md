@@ -1,5 +1,8 @@
 # User guide
 
+Use main menu **14** for read-only [Docker Management](remote-docker.md) on the
+selected Ubuntu server.
+
 Use main menu **13** for [File Transfer](file-transfer.md) between Windows and
 the selected Ubuntu server.
 

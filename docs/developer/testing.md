@@ -1,5 +1,77 @@
 # Testing
 
+## T23 Docker Management
+
+Dot-source the CLI and pass an already-selected alias. `Get-RemoteDocker`
+defaults to SSH batch mode. The menu opts into shared interactive authentication
+with `-PrepareAuthentication`.
+
+```powershell
+. ./devops.ps1
+$report = Get-RemoteDocker -HostAlias $profile.Alias -Operation Quick
+$report.Checks | Select-Object Check, Status, Reason, Observations
+```
+
+The report holds `HostAlias` and ordered `Checks`. Each finding has `Check`,
+`Status`, `Reason`, `Message`, and `Observations`. Use the stable check and
+reason values for programmatic decisions. `Check` returns `DockerCli`, `Compose`,
+and `Daemon`. `Quick` adds `Containers` using the same collector as `List`.
+`Inspect` takes a full 64-character lowercase hexadecimal `-ContainerId` from
+the list and returns `ContainerInspection` with image, state, health, and
+published port bindings.
+
+`OK` confirms the operation, `EMPTY` confirms an accessible daemon with zero
+containers, and `PARTIAL` preserves rows or inspection fields when health data
+is incomplete. `DockerMissing`, `ComposeMissing`, `PermissionDenied`,
+`DaemonConnectionFailed`, `DaemonAccessRequired`, `ContainerMissing`, and
+`SshFailed` distinguish common incomplete findings. Version findings report
+`Available` when known and `Version` when collected. Verified daemon access
+reports `Accessible = $true`. T24 applies deployment-strategy requirements to
+this evidence. T23a can use the same checks after setup.
+
+Run the isolated suites from the repository root. Windows PowerShell 5.1 with
+Pester 3.4.0 returned zero failures and skips in each suite.
+
+| Suite under `tests/` | Passed |
+| --- | ---: |
+| SSH/Remote/RemoteDocker.Tests.ps1 | 9 |
+| UI/Menu.Tests.ps1 | 24 |
+| SSH/Agent/SSHAuthentication.Integration.Tests.ps1 | 20 |
+| SSH/Remote/RemoteLog.Tests.ps1 | 23 |
+| SSH/Remote/RemoteProcess.Tests.ps1 | 15 |
+| SSH/Config | 14 |
+
+```powershell
+foreach ($suite in @(
+    'SSH/Remote/RemoteDocker.Tests.ps1'
+    'UI/Menu.Tests.ps1'
+    'SSH/Agent/SSHAuthentication.Integration.Tests.ps1'
+    'SSH/Remote/RemoteLog.Tests.ps1'
+    'SSH/Remote/RemoteProcess.Tests.ps1'
+    'SSH/Config'
+)) {
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
+    if ($LASTEXITCODE) { throw "Suite failed: $suite" }
+}
+$env:DEVOPS_T23_NATIVE_DOCKER = '1'
+try {
+    python -B tests/SSH/Remote/RemoteDockerWorker.Tests.py src/SSH/Remote/RemoteDocker.py
+}
+finally { Remove-Item Env:DEVOPS_T23_NATIVE_DOCKER }
+```
+
+The eight worker fixtures cover missing Docker and Compose, denied and failed
+daemon access, an accessible empty daemon, partial health data, disappearance,
+and inspection field filtering. The opt-in fixture runs the installed Docker
+CLI against a loopback Engine API fixture to verify template behavior with
+healthy containers and omitted health or port fields. It requires a Docker
+client and uses a temporary client configuration.
+
+On 2026-12-02, the project owner confirmed that T23 passed manual testing.
+The separate automated run on 2026-12-01 could not reach `ubuntu-dev` and
+had no usable Docker daemon in local Ubuntu WSL. Its missing-Docker menu
+path and Docker-present paths passed fixture verification.
+
 ## T22 File Transfer verification
 
 On 2026-12-01, the project owner confirmed live Ubuntu acceptance. Upload and

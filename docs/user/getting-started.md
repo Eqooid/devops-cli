@@ -24,6 +24,7 @@ The main menu displays:
 11. Network Diagnostics
 12. Server Security Audit
 13. File Transfer
+14. Docker Management
 0. Exit
 
 Up/Down Navigate   Enter Select   Esc/0 Exit

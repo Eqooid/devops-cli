@@ -5,6 +5,10 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 ## Implemented features
 
+- Docker Management (main menu **14**) checks Docker CLI and Compose versions,
+  daemon access, and container state, health, and published ports through a saved
+  SSH profile. [Docker Management guide](docs/user/remote-docker.md)
+
 - File Transfer (main menu **13**) uploads or downloads one file through a saved
   SSH profile. Quick File Transfer guides both directions.
   [File Transfer guide](docs/user/file-transfer.md)
