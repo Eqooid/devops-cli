@@ -8,9 +8,9 @@ function Get-RemoteDockerHealthLabel {
 }
 
 function Show-RemoteDockerReport {
-    param($Report, [switch]$Summary)
+    param($Report, [switch]$Summary, [switch]$Privileged)
 
-    Write-Host "Host $($Report.HostAlias)"
+    if (-not $Privileged) { Write-Host "Host $($Report.HostAlias)" }
     $labels = @{
         DockerCli = 'Docker CLI'; Compose = 'Docker Compose'; Daemon = 'Docker daemon'
         Containers = 'Containers'; ContainerInspection = 'Container inspection'
@@ -20,7 +20,7 @@ function Show-RemoteDockerReport {
         if ($check.Message) { Write-Host $check.Message }
         $data = $check.Observations
         if ($data.Version) { Write-Host (ConvertTo-RemoteLogDisplayText $data.Version 128) }
-        if ($check.Check -eq 'Daemon' -and $check.Status -eq 'OK') {
+        if (-not $Privileged -and $check.Check -eq 'Daemon' -and $check.Status -eq 'OK') {
             Write-Host 'The selected SSH user can access the Docker daemon.'
         }
         if ($check.Status -notin @('OK','PARTIAL')) { continue }
@@ -73,21 +73,66 @@ function Show-RemoteDockerMenu {
         Invoke-DevOpsAction {
             $profile = Select-SSHProfile
             if (-not $profile) { return }
-            $operation = @('Quick','Check','List','List')[$choice - 1]
-            $report = Get-RemoteDocker -HostAlias $profile.Alias -Operation $operation -PrepareAuthentication
-            if ($choice -eq 4 -and $report.Checks[0].Status -in @('OK','PARTIAL')) {
-                $rows = @($report.Checks[0].Observations.Rows)
+            $options = @{
+                HostAlias = $profile.Alias; Operation = @('Quick','Check','List','List')[$choice - 1]
+                PrepareAuthentication = $true
+            }
+            $retryOffered = $false
+            $approvedSocket = $null
+            while ($true) {
+                $report = Get-RemoteDocker @options
+                $denied = $report.Checks | Where-Object {
+                    $_.Check -in @('Daemon','Containers','ContainerInspection') -and
+                    $_.Status -eq 'RESTRICTED' -and $_.Reason -eq 'PermissionDenied'
+                } | Select-Object -First 1
+                # For ordinary inspection, show the selected container's report after the picker.
+                if ($choice -ne 4 -or $options.Operation -eq 'Inspect' -or $report.Checks[0].Status -notin @('OK','PARTIAL')) {
+                    Show-RemoteDockerReport $report -Summary:($choice -eq 1)
+                }
+                $list = $report.Checks[0]
+                if ($denied) {
+                    Write-Host 'SSH user access: RESTRICTED'
+                    if (-not $denied.SudoSocket -or ($approvedSocket -and $denied.SudoSocket -cne $approvedSocket)) {
+                        Write-Host 'Privileged diagnostic: the original Docker context or local socket could not be matched.'
+                    }
+                    else {
+                        if (-not $retryOffered) {
+                            $retryOffered = $true
+                            Write-Host 'This is a read-only diagnostic. Ubuntu may ask for your sudo password in the terminal.'
+                            if ((Read-Host 'Retry the Docker check with sudo? [y/N]') -match '\A(?:y|yes)\z') {
+                                $approvedSocket = $denied.SudoSocket
+                            }
+                        }
+                        if ($approvedSocket) {
+                            $retry = $options.Clone()
+                            $retry.PrepareAuthentication = $false
+                            $retry.SudoSocket = $approvedSocket
+                            if ($denied.Check -eq 'Containers') { $retry.Operation = 'List' }
+                            $privileged = Get-RemoteDocker @retry
+                            $list = $privileged.Checks[0]
+                            $outcome = if ('DaemonIdentityUnverified' -in $privileged.Checks.Reason) { 'original daemon unverified' }
+                                elseif ($list.Status -in @('OK','EMPTY','PARTIAL')) { 'daemon reachable' }
+                                else { 'read did not complete' }
+                            Write-Host "Privileged diagnostic: $outcome"
+                            Show-RemoteDockerReport $privileged -Privileged -Summary:($choice -eq 1)
+                        }
+                    }
+                }
+                if ($choice -ne 4 -or $options.Operation -ne 'List' -or $list.Status -notin @('OK','PARTIAL')) { return }
+                $rows = @($list.Observations.Rows)
                 $selection = Show-Menu -Title "SELECT CONTAINER ON $($profile.Alias)" -Items @($rows | ForEach-Object {
                     ConvertTo-RemoteLogDisplayText (Get-RemoteDockerContainerLabel $_) 100
                 })
                 if ($selection -isnot [int] -or $selection -lt 0 -or $selection -gt $rows.Count) {
                     throw 'Select a listed container.'
                 }
-                if ($selection -eq 0) { Write-Host "Host $($profile.Alias)"; return }
-                $report = Get-RemoteDocker -HostAlias $profile.Alias -Operation Inspect `
-                    -ContainerId $rows[$selection - 1].Id -PrepareAuthentication
+                if ($selection -eq 0) {
+                    if (-not $denied) { Write-Host "Host $($profile.Alias)" }
+                    return
+                }
+                $options.Operation = 'Inspect'
+                $options.ContainerId = $rows[$selection - 1].Id
             }
-            Show-RemoteDockerReport $report -Summary:($choice -eq 1)
         }
     }
 }

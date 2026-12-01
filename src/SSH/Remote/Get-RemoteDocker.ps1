@@ -5,7 +5,8 @@ function Get-RemoteDocker {
         [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z')][string]$HostAlias,
         [ValidateSet('Quick','Check','List','Inspect')][string]$Operation = 'Quick',
         [string]$ContainerId,
-        [switch]$PrepareAuthentication
+        [switch]$PrepareAuthentication,
+        [ValidatePattern('\A[0-9a-f]{64}\z')][string]$SudoSocket
     )
 
     $arguments = $Operation
@@ -18,6 +19,10 @@ function Get-RemoteDocker {
         'Check' { 'DockerCli'; 'Compose'; 'Daemon' }
         'List' { 'Containers' }
         'Inspect' { 'ContainerInspection' }
+    }
+    if ($SudoSocket) {
+        $checks = @($checks | Where-Object { $_ -notin @('DockerCli','Compose') })
+        $arguments = "Sudo $SudoSocket $arguments"
     }
     $messages = @{
         DockerMissing = 'The Docker CLI is missing from the SSH user PATH.'
@@ -35,16 +40,24 @@ function Get-RemoteDocker {
         RemoteToolsMissing = 'Required Ubuntu tooling is unavailable (python3, bash, base64 or timeout).'
         RemoteCommandFailed = 'The remote diagnostic could not complete.'
         InvalidRemoteOutput = 'The remote diagnostic did not return usable results.'
+        DaemonIdentityUnverified = 'The Docker context or local socket could not be matched to the original check.'
+        SudoFailed = 'Remote sudo was unsuccessful or cancelled.'
     }
 
     $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RemoteDocker.py')).TrimStart([char]0xfeff)
     $script = "command -v python3 >/dev/null || exit 127`npython3 - $arguments <<'DEVOPS_DOCKER_PY'`n$worker`nDEVOPS_DOCKER_PY"
+    $timeout = '40s'
+    if ($SudoSocket) {
+        $script = "stty -echo </dev/tty || exit 70`n$script"
+        $timeout = '--foreground --kill-after=3s 120s'
+    }
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script.Replace("`r`n", "`n")))
-    $command = "timeout 40s bash -c 'source <(printf %s $encoded | base64 -d)'"
+    $command = "timeout $timeout bash -c 'source <(printf %s $encoded | base64 -d)'"
     $failure = $null
     try {
         $native = Invoke-SSHCommand -HostAlias $HostAlias -Command $command -LogInspection `
-            -PrepareAuthentication:$PrepareAuthentication -BatchMode:(-not $PrepareAuthentication)
+            -PrepareAuthentication:$PrepareAuthentication -BatchMode:(-not ($PrepareAuthentication -or $SudoSocket)) `
+            -LogInspectionSudo:([bool]$SudoSocket)
     }
     catch { $failure = 'SshFailed' }
     if (-not $failure -and -not $native.Success) {
@@ -52,13 +65,21 @@ function Get-RemoteDocker {
             255 { 'SshFailed' }
             127 { 'RemoteToolsMissing' }
             124 { 'TimedOut' }
+            70 { if ($SudoSocket) { 'SudoFailed' } else { 'RemoteCommandFailed' } }
+            130 { if ($SudoSocket) { 'SudoFailed' } else { 'RemoteCommandFailed' } }
             default { 'RemoteCommandFailed' }
         }
     }
 
     if (-not $failure) {
         try {
-            $payload = ConvertFrom-Json -InputObject $native.Output -ErrorAction Stop
+            $output = $native.Output
+            if ($SudoSocket) {
+                $frames = [regex]::Matches($output, '(?m)^DEVOPS_DOCKER (\{[^\r\n]+\})\r?$')
+                if ($frames.Count -ne 1) { throw 'Missing or ambiguous Docker diagnostic frame.' }
+                $output = $frames[0].Groups[1].Value
+            }
+            $payload = ConvertFrom-Json -InputObject $output -ErrorAction Stop
             $results = @($payload.Checks)
             if ((@($results | ForEach-Object { $_.Check }) -join ',') -cne ($checks -join ',')) {
                 throw 'Unexpected Docker checks.'
@@ -83,6 +104,13 @@ function Get-RemoteDocker {
         HostAlias = $HostAlias
         Checks = @(foreach ($result in $results) {
             $observations = $result.Observations
+            $retrySocket = $null
+            if (-not $SudoSocket -and $result.Check -in @('Daemon','Containers','ContainerInspection') -and
+                $result.Status -eq 'RESTRICTED' -and $result.Reason -eq 'PermissionDenied' -and
+                $observations.SudoSocket -cmatch '\A[0-9a-f]{64}\z') {
+                $retrySocket = $observations.SudoSocket
+                $observations = [pscustomobject]@{}
+            }
             if ($result.Check -eq 'ContainerInspection') {
                 if ($result.Status -in @('OK','PARTIAL')) {
                     $observations = $observations | Select-Object Image, State, Health, @{
@@ -100,6 +128,7 @@ function Get-RemoteDocker {
                 Reason = $result.Reason
                 Message = $message
                 Observations = $observations
+                SudoSocket = $retrySocket
             }
         })
     }

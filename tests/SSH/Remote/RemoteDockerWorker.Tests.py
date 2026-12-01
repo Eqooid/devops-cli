@@ -75,6 +75,60 @@ class DockerWorkerTests(unittest.TestCase):
             result, = worker.collect("List")
             self.assertEqual((result["Status"], result["Reason"]), (status, reason))
 
+    def test_quick_retry_uses_actual_socket_denial_and_effective_context(self):
+        socket_id = "b" * 64
+        for context, connect_error, observed in [
+            ("default unix:///var/run/docker.sock", PermissionError, {"SudoSocket": socket_id}),
+            ("custom unix:///var/run/docker.sock", PermissionError, {}),
+            ("default unix:///run/user/1000/docker.sock", PermissionError, {}),
+            ("default tcp://127.0.0.1:2375", PermissionError, {}),
+            ("default unix:///var/run/docker.sock", ConnectionRefusedError, {}),
+            ("default unix:///var/run/docker.sock", None, {}),
+        ]:
+            with self.subTest(context=context, connect_error=connect_error), patch.object(
+                worker, "socket_identity", return_value=socket_id
+            ), patch.object(worker.socket, "AF_UNIX", 1, create=True), patch.object(worker.socket, "socket") as socket_factory:
+                self.run.reset_mock()
+                socket_factory.return_value.__enter__.return_value.connect.side_effect = connect_error
+                error = "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock"
+                self.run.side_effect = [self.cli, self.compose, self.output(error=error), self.output(context)]
+                _, _, result, containers = worker.collect("Quick")
+                self.assertEqual((result["Status"], result["Reason"]), ("RESTRICTED", "PermissionDenied"))
+                self.assertEqual(result["Observations"], observed)
+                self.assertEqual(containers["Status"], "SKIPPED")
+                self.assertEqual(self.run.call_args_list[2].args[0],
+                                 ["docker", "version", "--format", "{{.Server.Version}}"])
+
+    def test_privileged_quick_pins_socket_and_runs_only_daemon_and_list(self):
+        socket_id = "b" * 64
+        with patch.object(worker, "socket_identity", return_value=socket_id):
+            self.run.side_effect = [self.daemon, self.output()]
+            daemon, containers = worker.collect("Quick", sudo_socket=socket_id)
+        self.assertEqual((daemon["Status"], containers["Status"]), ("OK", "EMPTY"))
+        commands = [call.args[0] for call in self.run.call_args_list]
+        prefix = ["/usr/bin/sudo", "-p", "DEVOPS_SUDO_PASSWORD:", "--",
+                  "/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
+        self.assertEqual([command[:len(prefix)] for command in commands], [prefix, prefix])
+        self.assertEqual([command[len(prefix)] for command in commands], ["version", "container"])
+
+    def test_privileged_read_with_replaced_or_missing_socket_does_not_confirm_daemon(self):
+        socket_id = "b" * 64
+        for identity, calls in [([None], 0), (["c" * 64], 0), ([socket_id, "c" * 64], 1)]:
+            with self.subTest(identity=identity), patch.object(worker, "socket_identity", side_effect=identity):
+                self.run.reset_mock()
+                self.run.return_value = self.daemon
+                result, = worker.collect("Check", sudo_socket=socket_id)
+                self.assertEqual(result["Reason"], "DaemonIdentityUnverified")
+                self.assertEqual(self.run.call_count, calls)
+
+    def test_failed_sudo_prevents_dependent_container_read(self):
+        socket_id = "b" * 64
+        with patch.object(worker, "socket_identity", return_value=socket_id):
+            self.run.return_value = self.output(error="sudo: a password is required")
+            daemon, containers = worker.collect("Quick", sudo_socket=socket_id)
+        self.assertEqual((daemon["Reason"], containers["Status"]), ("SudoFailed", "SKIPPED"))
+        self.run.assert_called_once()
+
     def test_list_keeps_rows_if_health_is_partial(self):
         ids = [char * 64 for char in "abcd"]
         rows = [
@@ -141,6 +195,8 @@ class NativeDockerTemplateTests(unittest.TestCase):
                     data = [{"Id": container_id, "Names": ["/fixture"], "Image": "example:v1", "State": "exited"}]
                 elif path.endswith("/containers/" + container_id + "/json"):
                     data = detail
+                elif path.endswith("/version"):
+                    data = {"Version": "27.5.1", "ApiVersion": "1.51"}
                 else:
                     self.send_error(404)
                     return
@@ -162,6 +218,10 @@ class NativeDockerTemplateTests(unittest.TestCase):
                     "DOCKER_CONFIG": config, "DOCKER_CONTEXT": "", "DOCKER_HOST": f"tcp://127.0.0.1:{server.server_port}",
                     "DOCKER_TLS_VERIFY": "", "DOCKER_TLS": "", "DOCKER_API_VERSION": "", "NO_PROXY": "127.0.0.1",
                 }):
+                    self.assertTrue(worker.check_daemon()["Observations"]["Accessible"])
+                    context, error = worker.docker_command("context", "inspect", "--format", "{{.Name}} {{.Endpoints.docker.Host}}")
+                    self.assertIsNone(error)
+                    self.assertEqual(context, f"default tcp://127.0.0.1:{server.server_port}")
                     listed, = worker.collect("List")
                     self.assertEqual(listed["Status"], "OK", listed)
                     self.assertEqual(listed["Observations"]["Rows"][0]["Health"], "not-configured")

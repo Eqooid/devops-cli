@@ -9,11 +9,23 @@ Describe 'Docker diagnostics' {
         $script:operations = New-Object 'System.Collections.Generic.List[string]'
         $script:exitCode = 0
         $script:response = $null
+        $script:sudoResponse = $null
+        $script:sudoExitCode = 0
+        $script:answer = ''
+        $script:socket = 'b' * 64
+        $script:denied = @{ Check='Daemon'; Status='RESTRICTED'; Reason='PermissionDenied'; Observations=@{ SudoSocket=$script:socket } }
+        Mock Read-Host { $script:answer }
         Mock Invoke-SSHCommand {
             $encoded = [regex]::Match($Command, 'printf %s ([A-Za-z0-9+/=]+)').Groups[1].Value
             $worker = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))
             $operation = [regex]::Match($worker, 'python3 - ([^<]+) <<').Groups[1].Value
             $script:operations.Add($operation)
+            if ($LogInspectionSudo) {
+                $output = "`r`nDEVOPS_SUDO_PASSWORD:`r`nDEVOPS_DOCKER $script:sudoResponse`r`n"
+                return [pscustomobject]@{
+                    Success=($script:sudoExitCode -eq 0); ExitCode=$script:sudoExitCode; Output=$output; Error='fixture-secret'
+                }
+            }
             $check = @(
                 @{ Check='DockerCli'; Status='OK'; Observations=@{ Version='Docker version 27.5.1'; Available=$true } }
                 @{ Check='Compose'; Status='UNAVAILABLE'; Reason='ComposeMissing'; Observations=@{ Available=$false } }
@@ -34,7 +46,8 @@ Describe 'Docker diagnostics' {
                 default { throw "Unexpected operation $operation" }
             }
             $output = @{ Checks=@($checks) } | ConvertTo-Json -Depth 8 -Compress
-            if ($null -ne $script:response) { $output = $script:response }
+            if ($script:response -is [scriptblock]) { $output = & $script:response $operation @($checks) }
+            elseif ($null -ne $script:response) { $output = $script:response }
             [pscustomobject]@{ Success=($script:exitCode -eq 0); ExitCode=$script:exitCode; Output=$output; Error='fixture-secret' }
         }
         Mock Show-Menu {
@@ -100,6 +113,92 @@ Describe 'Docker diagnostics' {
             $HostAlias -eq 'fixture' -and $PrepareAuthentication -and $LogInspection -and -not $BatchMode
         }
         Assert-MockCalled Write-Host -Times 4 -Exactly -Scope It -ParameterFilter { "$Object" -eq 'Host fixture' }
+        Assert-MockCalled Read-Host -Times 0 -Exactly -Scope It
+    }
+
+    It 'keeps a programmatic permission denial and sends no privileged command' {
+        $script:response = { param($op, $checks) $checks[2] = $script:denied; @{ Checks=$checks } | ConvertTo-Json -Depth 8 -Compress }
+        (Get-RemoteDocker fixture -Operation Check).Checks[2].Status | Should Be RESTRICTED
+        Assert-MockCalled Read-Host -Times 0 -Exactly -Scope It
+        Assert-MockCalled Invoke-SSHCommand -Times 0 -Exactly -Scope It -ParameterFilter { $LogInspectionSudo }
+    }
+
+    It 'defaults to No and keeps the original report without a privileged command' {
+        $script:response = { param($op, $checks) $checks[2] = $script:denied; @{ Checks=$checks } | ConvertTo-Json -Depth 8 -Compress }
+        foreach ($choice in @(2, 1, 0)) { $script:choices.Enqueue($choice) }
+        Show-RemoteDockerMenu
+        Assert-MockCalled Read-Host -Times 1 -Exactly -Scope It -ParameterFilter { $Prompt -eq 'Retry the Docker check with sudo? [y/N]' }
+        Assert-MockCalled Invoke-SSHCommand -Times 0 -Exactly -Scope It -ParameterFilter { $LogInspectionSudo }
+        Assert-MockCalled Write-Host -Times 1 -Exactly -Scope It -ParameterFilter { "$Object" -eq 'SSH user access: RESTRICTED' }
+    }
+
+    It 'offers sudo in Quick and reports the privileged daemon and container checks separately' {
+        $script:response = {
+            param($op, $checks)
+            $checks[2] = $script:denied
+            $checks[3] = @{ Check='Containers'; Status='SKIPPED'; Reason='DaemonAccessRequired'; Observations=@{} }
+            @{ Checks=$checks } | ConvertTo-Json -Depth 8 -Compress
+        }
+        $script:answer = 'y'
+        $script:sudoResponse = '{"Checks":[{"Check":"Daemon","Status":"OK","Observations":{"Accessible":true}},{"Check":"Containers","Status":"EMPTY","Reason":"NoContainers","Observations":{"Rows":[]}}]}'
+        foreach ($choice in @(1, 1, 0)) { $script:choices.Enqueue($choice) }
+        Show-RemoteDockerMenu
+        ($script:operations -join ',') | Should Be "Quick,Sudo $script:socket Quick"
+        Assert-MockCalled Read-Host -Times 1 -Exactly -Scope It
+        Assert-MockCalled Invoke-SSHCommand -Times 1 -Exactly -Scope It -ParameterFilter {
+            $LogInspectionSudo -and $LogInspection -and -not $BatchMode -and -not $PrepareAuthentication -and $HostAlias -eq 'fixture'
+        }
+        Assert-MockCalled Write-Host -Times 1 -Exactly -Scope It -ParameterFilter { "$Object" -eq 'SSH user access: RESTRICTED' }
+        Assert-MockCalled Write-Host -Times 1 -Exactly -Scope It -ParameterFilter { "$Object" -eq 'Privileged diagnostic: daemon reachable' }
+        Assert-MockCalled Write-Host -Times 0 -Exactly -Scope It -ParameterFilter { "$Object" -eq 'The selected SSH user can access the Docker daemon.' }
+    }
+
+    It 'preserves RESTRICTED on sudo failure, interruption and an unmatched endpoint' {
+        $script:response = { param($op, $checks) $checks[2] = $script:denied; @{ Checks=$checks } | ConvertTo-Json -Depth 8 -Compress }
+        $script:answer = 'y'
+        foreach ($exit in @(70, 130, 0)) {
+            $script:sudoExitCode = $exit
+            $script:sudoResponse = '{"Checks":[{"Check":"Daemon","Status":"FAILED","Reason":"DaemonIdentityUnverified","Observations":{}}]}'
+            foreach ($choice in @(2, 1, 0)) { $script:choices.Enqueue($choice) }
+            Show-RemoteDockerMenu
+        }
+        Assert-MockCalled Read-Host -Times 3 -Exactly -Scope It
+        Assert-MockCalled Write-Host -Times 3 -Exactly -Scope It -ParameterFilter { "$Object" -eq 'SSH user access: RESTRICTED' }
+        Assert-MockCalled Write-Host -Times 2 -Exactly -Scope It -ParameterFilter { "$Object" -eq 'Privileged diagnostic: read did not complete' }
+        Assert-MockCalled Write-Host -Times 1 -Exactly -Scope It -ParameterFilter { "$Object" -eq 'Privileged diagnostic: original daemon unverified' }
+        Assert-MockCalled Write-Host -Times 0 -Exactly -Scope It -ParameterFilter { "$Object" -match 'daemon reachable|fixture-secret' }
+    }
+
+    It 'keeps unsupported endpoint denials and connection failures on their own paths' {
+        foreach ($case in @(
+            @{ Status='RESTRICTED'; Reason='PermissionDenied' },
+            @{ Status='UNAVAILABLE'; Reason='DaemonConnectionFailed' },
+            @{ Status='FAILED'; Reason='SshFailed' }
+        )) {
+            $script:response = @{ Checks=@(@{ Check='Containers'; Status=$case.Status; Reason=$case.Reason; Observations=@{} }) } |
+                ConvertTo-Json -Depth 8 -Compress
+            foreach ($choice in @(3, 1, 0)) { $script:choices.Enqueue($choice) }
+            Show-RemoteDockerMenu
+        }
+        Assert-MockCalled Read-Host -Times 0 -Exactly -Scope It
+        Assert-MockCalled Invoke-SSHCommand -Times 0 -Exactly -Scope It -ParameterFilter { $LogInspectionSudo }
+        Assert-MockCalled Write-Host -Times 1 -Exactly -Scope It -ParameterFilter { "$Object" -match 'context or local socket could not be matched' }
+    }
+
+    It 'offers sudo once when both the container picker and selected inspection are denied' {
+        $script:answer = 'y'
+        $script:response = {
+            param($operation, $checks)
+            $script:sudoResponse = @{ Checks=$checks } | ConvertTo-Json -Depth 8 -Compress
+            $denied = @{ Check=$checks[0].Check; Status='RESTRICTED'; Reason='PermissionDenied'; Observations=@{ SudoSocket=$script:socket } }
+            @{ Checks=@($denied) } | ConvertTo-Json -Depth 8 -Compress
+        }
+        foreach ($choice in @(4, 1, 1, 0)) { $script:choices.Enqueue($choice) }
+        Show-RemoteDockerMenu
+        ($script:operations -join ',') | Should Be "List,Sudo $script:socket List,Inspect $script:containerId,Sudo $script:socket Inspect $script:containerId"
+        Assert-MockCalled Read-Host -Times 1 -Exactly -Scope It
+        Assert-MockCalled Write-Host -Times 2 -Exactly -Scope It -ParameterFilter { "$Object" -eq 'SSH user access: RESTRICTED' }
+        Assert-MockCalled Write-Host -Times 0 -Exactly -Scope It -ParameterFilter { "$Object" -match 'fixture-secret' }
     }
 
     It 'sends no SSH command when server selection is cancelled or the profile list is empty' {

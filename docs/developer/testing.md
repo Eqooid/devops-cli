@@ -29,12 +29,20 @@ is incomplete. `DockerMissing`, `ComposeMissing`, `PermissionDenied`,
 reports `Accessible = $true`. T24 applies deployment-strategy requirements to
 this evidence. T23a can use the same checks after setup.
 
+The Docker menu owns retry approval. Ordinary calls to `Get-RemoteDocker`
+return the SSH-user findings even when the daemon refuses access. On an
+eligible denial, `SudoSocket` identifies the verified local socket so the menu
+can request a separate diagnostic over the shared SSH terminal transport.
+The worker pins the retry to that endpoint and checks socket identity before
+and after each privileged read. Focused fixtures cover default-No approval,
+separate privileged results, interruption, and socket replacement.
+
 Run the isolated suites from the repository root. Windows PowerShell 5.1 with
 Pester 3.4.0 returned zero failures and skips in each suite.
 
 | Suite under `tests/` | Passed |
 | --- | ---: |
-| SSH/Remote/RemoteDocker.Tests.ps1 | 9 |
+| SSH/Remote/RemoteDocker.Tests.ps1 | 15 |
 | UI/Menu.Tests.ps1 | 24 |
 | SSH/Agent/SSHAuthentication.Integration.Tests.ps1 | 20 |
 | SSH/Remote/RemoteLog.Tests.ps1 | 23 |
@@ -60,17 +68,20 @@ try {
 finally { Remove-Item Env:DEVOPS_T23_NATIVE_DOCKER }
 ```
 
-The eight worker fixtures cover missing Docker and Compose, denied and failed
+The 12 worker fixtures cover missing Docker and Compose, denied and failed
 daemon access, an accessible empty daemon, partial health data, disappearance,
-and inspection field filtering. The opt-in fixture runs the installed Docker
-CLI against a loopback Engine API fixture to verify template behavior with
-healthy containers and omitted health or port fields. It requires a Docker
-client and uses a temporary client configuration.
+inspection field filtering, and sudo retry eligibility. The opt-in fixture runs
+the installed Docker CLI against a loopback Engine API fixture to verify the
+version query and template behavior. It requires a Docker client and uses a
+temporary client configuration.
 
 On 2026-12-02, the project owner confirmed that T23 passed manual testing.
 The separate automated run on 2026-12-01 could not reach `ubuntu-dev` and
 had no usable Docker daemon in local Ubuntu WSL. Its missing-Docker menu
 path and Docker-present paths passed fixture verification.
+
+On 2026-12-02, the project owner also confirmed that the interactive sudo
+retry succeeded in **Quick Docker Health Check**.
 
 ## T22 File Transfer verification
 

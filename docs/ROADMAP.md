@@ -12,7 +12,7 @@
 | T19 | [Network Diagnostics](user/network-diagnostics.md) | COMPLETE — VERIFIED by the project owner |
 | T20 | [Server Security Audit](user/server-security-audit.md) | Implemented checks and sudo retry manually verified by the project owner on 2026-11-30; listener inventory requires a port-independent mode in the T19 collector |
 | T22 | [Remote File Transfer](user/file-transfer.md) | COMPLETE — VERIFIED by the project owner on Ubuntu on 2026-12-01 |
-| T23 | [Remote Docker Management](user/remote-docker.md) | COMPLETE — VERIFIED by the project owner on 2026-12-02 |
+| T23 | [Remote Docker Management](user/remote-docker.md) | COMPLETE — VERIFIED by the project owner on 2026-12-02, including the Quick Docker Health Check sudo retry |
 | T23a | Quick Docker Setup | Future. Reuses T23 diagnostics for verification. |
 | T24 | Quick Pre-Deployment Check | Future. Uses T23 evidence and applies deployment-strategy requirements. |
 | T25 | Automated Deployment Workflow | Future; user-facing name: Quick Deploy |
