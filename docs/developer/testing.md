@@ -83,6 +83,67 @@ path and Docker-present paths passed fixture verification.
 On 2026-12-02, the project owner also confirmed that the interactive sudo
 retry succeeded in **Quick Docker Health Check**.
 
+## T23a Quick Docker Setup
+
+The setup preview resolves APT packages as the SSH user with scratch indexes
+and update hooks disabled. Ubuntu's APT downloader fetches the signing key
+with address-family fallback and a separate deadline. Approval binds the SSH host boot identity, Ubuntu
+target, repository state, signing key and exact resolved package plan. Apply
+uses the shared SSH sudo terminal. It rechecks the preview, publishes missing
+repository files without overwriting existing files, refreshes system indexes,
+and checks the effective plan again. An APT hook validates the transaction
+under the dpkg lock before package changes. T23 then checks the local daemon
+using normal SSH-user permissions.
+
+The sudo fixtures exercise confirmation before authentication, authorization
+denial, cancelled and failed authentication, and password-required and
+passwordless outcomes without a console.
+
+Run each Pester suite in its own Windows PowerShell 5.1 process. The setup
+fixtures simulate SSH and package changes. The final run had zero failures and
+skips across these suites.
+
+| Suite | Passed |
+| --- | ---: |
+| Quick Docker Setup Pester | 14 |
+| Quick Docker Setup worker | 9 |
+| T23 Docker diagnostics Pester | 15 |
+| T23 Docker worker with native Docker CLI fixture | 12 |
+| UI Menu | 24 |
+| SSH Authentication Integration | 20 |
+| Remote Log | 24 |
+| Server Security Audit | 10 |
+| Remote Service Action | 11 |
+| SSH Config | 14 |
+
+```powershell
+foreach ($suite in @(
+    'SSH/Remote/RemoteDockerSetup.Tests.ps1'
+    'SSH/Remote/RemoteDocker.Tests.ps1'
+    'UI/Menu.Tests.ps1'
+    'SSH/Agent/SSHAuthentication.Integration.Tests.ps1'
+    'SSH/Remote/RemoteLog.Tests.ps1'
+    'SSH/Remote/RemoteServerSecurity.Tests.ps1'
+    'SSH/Remote/RemoteServiceAction.Tests.ps1'
+    'SSH/Config'
+)) {
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
+    if ($LASTEXITCODE) { throw "Suite failed: $suite" }
+}
+python -B tests/SSH/Remote/RemoteDockerSetupWorker.Tests.py src/SSH/Remote/RemoteDockerSetup.py
+$env:DEVOPS_T23_NATIVE_DOCKER = '1'
+try {
+    python -B tests/SSH/Remote/RemoteDockerWorker.Tests.py src/SSH/Remote/RemoteDocker.py
+}
+finally { Remove-Item Env:DEVOPS_T23_NATIVE_DOCKER }
+```
+
+On 2026-12-03, the read-only preview on `ubuntu-dev` reached the `INSTALL`
+confirmation and showed five versioned packages. A scripted Enter cancelled
+the action. Live package installation and post-install verification remain
+pending on an explicitly approved disposable Ubuntu VM.
+See the [manual checks](../user/remote-docker.md#live-verification).
+
 ## T22 File Transfer verification
 
 On 2026-12-01, the project owner confirmed live Ubuntu acceptance. Upload and

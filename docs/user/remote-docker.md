@@ -10,11 +10,12 @@ or **0** to go back or cancel a selection.
 | 2. Check Docker & Compose | Separate findings for the Docker CLI version, Compose plugin version, and the SSH user's access to the configured daemon |
 | 3. List Containers | Running and stopped containers with name or ID, image, state, and health |
 | 4. Inspect Container | Choose a container from the list to see its image, state, health, and reported published port bindings |
+| 5. Quick Docker Setup | Preview and approve a fresh Docker Engine and Compose installation on an eligible Ubuntu server |
 
 The checks run under the selected SSH user's permissions and use the Docker
 context available to that user. They require the standard Ubuntu `python3`
-(3.7 or later), Bash, `base64`, and `timeout` tools. Docker Management is
-read-only. Docker installation is planned for T23a.
+(3.7 or later), Bash, `base64`, and `timeout` tools. Actions 1–4 are
+read-only.
 
 An absent CLI or Compose plugin reports `UNAVAILABLE`. Denied daemon access
 reports `RESTRICTED`. A daemon connection failure has a separate explanation.
@@ -39,6 +40,48 @@ and reports `PARTIAL`. Inspection reports active port bindings supplied by
 Docker. If the selected container disappears before the inspection query, the
 action reports it as unavailable and returns to the menu.
 
+## Quick Docker Setup
+
+Open **14 > 5** and select the saved server. Setup first runs the Docker and
+Compose checks and inspects Ubuntu, APT, Docker-related packages, and repository
+configuration. A complete existing installation is reported and preserved.
+Conflicting packages, incomplete installs, daemon configuration, foreign Docker
+repositories, and unfinished dpkg operations require review.
+
+The setup supports Ubuntu 22.04, 24.04, 26.04, and 26.10 on amd64, armhf,
+arm64, s390x, and ppc64el. The host needs systemd, standard APT paths, working
+configured repositories, and access to Docker's HTTPS repository. Approval
+requires an account authorized for the setup's remote sudo command.
+[Docker's Ubuntu installation instructions](https://docs.docker.com/engine/install/ubuntu/)
+
+The preview resolves exact versions of Docker Engine, the Docker CLI,
+containerd, Buildx, Compose, and required dependencies using temporary APT
+metadata. It shows the target, the signing key and source paths, and the
+expected APT and service changes. Type **INSTALL** to approve, or press Enter
+to cancel. Ubuntu handles the sudo prompt in the SSH terminal. Password input
+is hidden. Once the approved command starts, the console shows setup and APT
+progress. Package scripts
+can enable and start Docker and containerd, create the docker group, and set up
+Docker networking and firewall rules. Setup leaves existing user memberships
+as configured.
+
+The preview runs without sudo. After approval, Ubuntu can reuse a valid sudo
+session or run an authorized passwordless command. If authentication is
+required and the SSH session cannot prompt, rerun the action from an
+interactive PowerShell console with a profile that permits a remote TTY.
+Sudo policy denial and failed authentication are reported separately.
+
+Setup records the completed steps if a later step fails. A rerun rechecks the
+host and can reuse its matching key and source after an interrupted repository
+setup. A changed package plan or partial Docker installation stops for review.
+
+After installation, T23 checks versions and local daemon access as the selected
+SSH user. The menu can show **Installation: SUCCESS** and **SSH user access:
+RESTRICTED** together. If you approve the separate read-only sudo diagnostic,
+the original user-access result stays visible and readiness stays unverified
+until an ordinary check succeeds. Setup does not pull images or create test
+containers.
+
 ## Live verification
 
 On a saved host without Docker, use **14 > 1** and select the host. Expect
@@ -53,5 +96,11 @@ and press Enter at the retry prompt. Run the action again and approve the
 retry to check the separate privileged result. Repeat and cancel the remote
 sudo prompt if the host requires a password. Keep the account and socket
 permissions as configured.
+
+Live T23a installation verification is pending. On an explicitly approved
+disposable Ubuntu VM, first cancel the setup and check that the source, key,
+and package state are unchanged. Then approve a fresh plan, check the separate
+installation and daemon access results, and reopen the action to verify it
+reports the existing installation.
 
 [Developer interface and test results](../developer/testing.md#t23-docker-management)

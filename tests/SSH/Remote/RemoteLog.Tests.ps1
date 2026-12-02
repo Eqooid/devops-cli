@@ -279,6 +279,16 @@ using System.Threading;
 public class LogSSHFixture {
     public static int Main(string[] args) {
         string path = Assembly.GetExecutingAssembly().Location;
+        if (args.Length == 1 && args[0] == "setup-progress-fixture") {
+            Console.Write("\nDEVOPS_DOCKER_SETUP_STA");
+            Console.Out.Flush();
+            Thread.Sleep(150);
+            Console.WriteLine("RTED");
+            Console.WriteLine("DEVOPS_DOCKER_SETUP_REFRESHING");
+            Console.Out.Flush();
+            for (int i=0; i<100 && !File.Exists(path + ".running"); i++) Thread.Sleep(25);
+            return File.Exists(path + ".running") ? 0 : 70;
+        }
         File.WriteAllLines(path + ".args", args);
         File.WriteAllText(path + ".terminal", Console.IsInputRedirected.ToString());
         Console.Write("DEVOPS_SUDO_");
@@ -307,5 +317,14 @@ public class LogSSHFixture {
         $argv[-2] | Should Be demo
         $argv[-1] | Should Match "^timeout .* bash -c 'source <\(printf %s "
         [IO.File]::ReadAllText($script:probe + '.terminal') | Should Be ([Console]::IsInputRedirected.ToString())
+    }
+    It 'shows Docker Setup start and APT progress before the native process exits' {
+        Mock Write-Host { } -ParameterFilter { "$Object" -match 'Docker Setup started' }
+        Mock Write-Host { [IO.File]::WriteAllText($script:probe + '.running', 'shown') } -ParameterFilter { "$Object" -match 'Refreshing system APT indexes' }
+        $exitCode = Invoke-SSHLogTerminal -Executable $script:probe -Arguments 'setup-progress-fixture' `
+            -OutputFile (Join-Path $TestDrive 'setup.stdout') -ErrorFile (Join-Path $TestDrive 'setup.stderr')
+        $exitCode | Should Be 0
+        Assert-MockCalled Write-Host -Times 1 -Exactly -Scope It -ParameterFilter { "$Object" -match 'Docker Setup started' }
+        Assert-MockCalled Write-Host -Times 1 -Exactly -Scope It -ParameterFilter { "$Object" -match 'Refreshing system APT indexes' }
     }
 }

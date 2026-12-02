@@ -77,6 +77,7 @@ $scriptFiles = @(
     (Join-Path $remoteDirectory "Invoke-RemoteFileTransfer.ps1"),
     (Join-Path $remoteDirectory "Show-RemoteFileTransferMenu.ps1"),
     (Join-Path $remoteDirectory "Get-RemoteDocker.ps1"),
+    (Join-Path $remoteDirectory "Invoke-RemoteDockerSetup.ps1"),
     (Join-Path $remoteDirectory "Show-RemoteDockerMenu.ps1")
 )
 

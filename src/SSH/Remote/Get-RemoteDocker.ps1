@@ -6,7 +6,8 @@ function Get-RemoteDocker {
         [ValidateSet('Quick','Check','List','Inspect')][string]$Operation = 'Quick',
         [string]$ContainerId,
         [switch]$PrepareAuthentication,
-        [ValidatePattern('\A[0-9a-f]{64}\z')][string]$SudoSocket
+        [ValidatePattern('\A[0-9a-f]{64}\z')][string]$SudoSocket,
+        [switch]$LocalDaemon
     )
 
     $arguments = $Operation
@@ -19,6 +20,10 @@ function Get-RemoteDocker {
         'Check' { 'DockerCli'; 'Compose'; 'Daemon' }
         'List' { 'Containers' }
         'Inspect' { 'ContainerInspection' }
+    }
+    if ($LocalDaemon) {
+        if ($Operation -ne 'Check' -or $SudoSocket) { throw 'Local daemon verification requires an ordinary Check operation.' }
+        $arguments = "Local $arguments"
     }
     if ($SudoSocket) {
         $checks = @($checks | Where-Object { $_ -notin @('DockerCli','Compose') })

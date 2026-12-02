@@ -50,8 +50,11 @@ function Invoke-SSHCommand {
     if ($LogInspection -and $HostAlias -notmatch '\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z') {
         throw 'Invalid SSH host alias.'
     }
-    if ($LogInspectionSudo -and $Command -notmatch "\Atimeout --foreground --kill-after=3s 120s bash -c 'source <\(printf %s [A-Za-z0-9+/=]+ \| base64 -d\)'\z") {
-        throw 'Invalid log inspection command envelope.'
+    if ($LogInspectionSudo) {
+        if ($Command -cnotmatch "\Atimeout --foreground --kill-after=3s (120|900)s bash -c 'source <\(printf %s [A-Za-z0-9+/=]+ \| base64 -d\)'\z") {
+            throw 'Invalid log inspection command envelope.'
+        }
+        $terminalTimeout = 30 + [int]$Matches[1]
     }
     if ($PrepareAuthentication -and -not $BatchMode) { Initialize-SSHAuthentication -HostAlias $HostAlias }
 
@@ -86,7 +89,8 @@ function Invoke-SSHCommand {
         # Execute SSH with terminal access for passphrase prompts.
         # Output and errors are captured in temporary files.
         if ($LogInspectionSudo) {
-            $exitCode = Invoke-SSHLogTerminal -Executable $sshExecutable.Source -Arguments $sshArguments -OutputFile $outputFile -ErrorFile $errorFile
+            $exitCode = Invoke-SSHLogTerminal -Executable $sshExecutable.Source -Arguments $sshArguments `
+                -OutputFile $outputFile -ErrorFile $errorFile -TimeoutSeconds $terminalTimeout
         }
         elseif ($LogInspection) {
             # Native stderr must not throw before exit inspection in PowerShell 5.1.
@@ -163,7 +167,7 @@ function Invoke-SSHStream {
 }
 
 function Invoke-SSHLogTerminal {
-    param([string]$Executable, [string[]]$Arguments, [string]$OutputFile, [string]$ErrorFile)
+    param([string]$Executable, [string[]]$Arguments, [string]$OutputFile, [string]$ErrorFile, [int]$TimeoutSeconds = 150)
 
     # Like T15 service actions, inherit stdin and use an SSH PTY. Watch its
     # output for the fixed sudo prompt even when it arrives without a newline.
@@ -182,14 +186,19 @@ function Invoke-SSHLogTerminal {
         $writer = New-Object IO.StreamWriter($OutputFile, $false, [Text.Encoding]::UTF8)
         $stderr = $process.StandardError.ReadToEndAsync()
         $buffer = New-Object char[] 4096
-        $prompt = 'DEVOPS_SUDO_PASSWORD:'
+        $terminalMessages = @{
+            'DEVOPS_DOCKER_SETUP_STARTED' = 'Docker Setup started. Rechecking the approved plan...'
+            'DEVOPS_DOCKER_SETUP_REFRESHING' = 'Refreshing system APT indexes...'
+            'DEVOPS_DOCKER_SETUP_INSTALLING' = 'Installing the approved Docker packages...'
+        }
+        $terminalMarker = 'DEVOPS_SUDO_PASSWORD:|(?m)^DEVOPS_DOCKER_SETUP_(?:STARTED|REFRESHING|INSTALLING)\r?\n'
         $tail = ''
         $size = 0
         $elapsed = [Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             $read = $process.StandardOutput.ReadAsync($buffer, 0, $buffer.Length)
             while (-not $read.IsCompleted) {
-                if ($elapsed.Elapsed.TotalSeconds -gt 150) { throw 'SSH log inspection timed out.' }
+                if ($elapsed.Elapsed.TotalSeconds -gt $TimeoutSeconds) { throw 'SSH terminal command timed out.' }
                 Start-Sleep -Milliseconds 50
             }
             $length = $read.GetAwaiter().GetResult()
@@ -199,13 +208,13 @@ function Invoke-SSHLogTerminal {
             $data = [string]::new($buffer, 0, $length)
             $writer.Write($data)
             $chunk = $tail + $data
-            $position = $chunk.IndexOf($prompt, [StringComparison]::Ordinal)
-            while ($position -ge 0) {
-                Write-Host 'Ubuntu sudo password: ' -NoNewline
-                $chunk = $chunk.Substring($position + $prompt.Length)
-                $position = $chunk.IndexOf($prompt, [StringComparison]::Ordinal)
+            foreach ($marker in [regex]::Matches($chunk, $terminalMarker)) {
+                if ($marker.Index + $marker.Length -le $tail.Length) { continue }
+                $name = $marker.Value.TrimEnd()
+                if ($name -eq 'DEVOPS_SUDO_PASSWORD:') { Write-Host 'Ubuntu sudo password: ' -NoNewline }
+                else { Write-Host "`n$($terminalMessages[$name])" }
             }
-            $tail = $chunk.Substring([Math]::Max(0, $chunk.Length - $prompt.Length + 1))
+            $tail = $chunk.Substring([Math]::Max(0, $chunk.Length - 64))
         }
         if (-not $process.WaitForExit(5000)) { throw 'SSH did not exit after closing output.' }
         [IO.File]::WriteAllText($ErrorFile, $stderr.GetAwaiter().GetResult())

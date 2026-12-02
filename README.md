@@ -7,7 +7,8 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 - Docker Management (main menu **14**) checks Docker CLI and Compose versions,
   daemon access, and container state, health, and published ports through a saved
-  SSH profile. [Docker Management guide](docs/user/remote-docker.md)
+  SSH profile. Quick Docker Setup previews and installs Docker Engine and Compose
+  on an eligible Ubuntu server after approval. [Docker Management guide](docs/user/remote-docker.md)
 
 - File Transfer (main menu **13**) uploads or downloads one file through a saved
   SSH profile. Quick File Transfer guides both directions.
@@ -47,8 +48,9 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 - View remote hostname, OS, kernel, CPU, RAM, root disk usage, and uptime through
   one SSH execution using main menu **5 — Remote System Information**.
 
-There is no deployment, provisioning, package installation, key deletion, or
-automatic SSH server configuration feature.
+Remote package installation is limited to Quick Docker Setup. Deployment,
+general-purpose provisioning, key deletion, and automatic SSH server
+configuration are outside the current feature set.
 
 ## Requirements and quick start
 

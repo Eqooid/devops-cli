@@ -45,12 +45,13 @@ def socket_identity():
     return None
 
 
-def local_socket_denied(identity):
-    context, error = docker_command("context", "inspect", "--format", "{{.Name}} {{.Endpoints.docker.Host}}")
-    if error or context not in (f"default {LOCAL_HOST}", "default unix:///run/docker.sock"):
-        return False
-    if context != f"default {LOCAL_HOST}" and os.path.realpath("/run/docker.sock") != os.path.realpath(LOCAL_SOCKET):
-        return False
+def local_socket_denied(identity, pinned):
+    if not pinned:
+        context, error = docker_command("context", "inspect", "--format", "{{.Name}} {{.Endpoints.docker.Host}}")
+        if error or context not in (f"default {LOCAL_HOST}", "default unix:///run/docker.sock"):
+            return False
+        if context != f"default {LOCAL_HOST}" and os.path.realpath("/run/docker.sock") != os.path.realpath(LOCAL_SOCKET):
+            return False
     # Verify the kernel's denial without relying on Docker's error wording.
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -63,8 +64,10 @@ def local_socket_denied(identity):
     return False
 
 
-def docker_command(*args, sudo_socket=None):
+def docker_command(*args, sudo_socket=None, local_daemon=False):
     command = ["docker"]
+    if local_daemon:
+        command += ["--host", LOCAL_HOST]
     if sudo_socket:
         if socket_identity() != sudo_socket:
             return "", "DaemonIdentityUnverified"
@@ -97,7 +100,7 @@ def docker_command(*args, sudo_socket=None):
     ):
         return "", "ComposeMissing"
     if re.search(r"permission denied|access denied|authorization denied|\bforbidden\b|\bunauthorized\b", diagnostic):
-        if identity and local_socket_denied(identity):
+        if identity and local_socket_denied(identity, local_daemon):
             return output, ("PermissionDenied", identity)
         return output, "PermissionDenied"
     if re.search(r"cannot connect|connection refused|connection reset|dial (?:unix|tcp)|error during connect|\bis the docker daemon running\b", diagnostic):
@@ -120,7 +123,7 @@ def failed(check, reason, **observations):
     return finding(check, status, reason, **observations)
 
 
-def check_docker():
+def check_docker(local_daemon=False):
     if not shutil.which("docker"):
         return [
             failed("DockerCli", "DockerMissing", Available=False),
@@ -133,11 +136,12 @@ def check_docker():
     compose = failed("Compose", error, Available=False if error == "ComposeMissing" else None) if error else (
         finding("Compose", Available=True, Version=version)
     )
-    return [cli, compose, check_daemon()]
+    return [cli, compose, check_daemon(local_daemon=local_daemon)]
 
 
-def check_daemon(sudo_socket=None):
-    version, error = docker_command("version", "--format", "{{.Server.Version}}", sudo_socket=sudo_socket)
+def check_daemon(sudo_socket=None, local_daemon=False):
+    version, error = docker_command("version", "--format", "{{.Server.Version}}", sudo_socket=sudo_socket,
+                                    local_daemon=local_daemon)
     if not error and not version:
         error = "InvalidDockerOutput"
     return failed("Daemon", error) if error else finding("Daemon", Accessible=True)
@@ -218,14 +222,14 @@ def inspect_container(container_id, sudo_socket=None):
     return finding("ContainerInspection", **observations)
 
 
-def collect(operation, container_id=None, sudo_socket=None):
+def collect(operation, container_id=None, sudo_socket=None, local_daemon=False):
     if operation == "Inspect" and not CONTAINER_ID.fullmatch(container_id or ""):
         raise ValueError("Invalid container ID")
     if operation == "List":
         return [list_containers(sudo_socket)]
     if operation == "Inspect":
         return [inspect_container(container_id, sudo_socket)]
-    checks = [check_daemon(sudo_socket)] if sudo_socket else check_docker()
+    checks = [check_daemon(sudo_socket)] if sudo_socket else check_docker(local_daemon=local_daemon)
     if operation == "Quick":
         daemon = checks[-1]
         checks.append(list_containers(sudo_socket) if daemon["Status"] == "OK" else
@@ -240,4 +244,7 @@ if __name__ == "__main__":
         args.pop(0)
         print("\nDEVOPS_DOCKER " + json.dumps({"Checks": collect(*args, sudo_socket=sudo_socket)}))
     else:
-        print(json.dumps({"Checks": collect(*args)}))
+        local_daemon = args[0] == "Local"
+        if local_daemon:
+            args.pop(0)
+        print(json.dumps({"Checks": collect(*args, local_daemon=local_daemon)}))

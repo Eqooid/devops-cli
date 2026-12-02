@@ -64,8 +64,33 @@ function Get-RemoteDockerContainerLabel {
     return $Container.Id
 }
 
+function Invoke-RemoteDockerDiagnosticRetry {
+    param($Denied, [hashtable]$Options, [string]$ApprovedSocket, [switch]$Summary)
+
+    if (-not $Denied.SudoSocket -or ($ApprovedSocket -and $Denied.SudoSocket -cne $ApprovedSocket)) {
+        Write-Host 'Privileged diagnostic: the original Docker context or local socket could not be matched.'
+        return
+    }
+    if (-not $ApprovedSocket) {
+        Write-Host 'This is a read-only diagnostic. Ubuntu may ask for your sudo password in the terminal.'
+        if ((Read-Host 'Retry the Docker check with sudo? [y/N]') -notmatch '\A(?:y|yes)\z') { return }
+        $ApprovedSocket = $Denied.SudoSocket
+    }
+    $retry = $Options.Clone()
+    $retry.PrepareAuthentication = $false
+    $retry.SudoSocket = $ApprovedSocket
+    if ($Denied.Check -eq 'Containers') { $retry.Operation = 'List' }
+    $privileged = Get-RemoteDocker @retry
+    $outcome = if ('DaemonIdentityUnverified' -in $privileged.Checks.Reason) { 'original daemon unverified' }
+        elseif ($privileged.Checks[0].Status -in @('OK','EMPTY','PARTIAL')) { 'daemon reachable' }
+        else { 'read did not complete' }
+    Write-Host "Privileged diagnostic: $outcome"
+    Show-RemoteDockerReport $privileged -Privileged -Summary:$Summary
+    [pscustomobject]@{ ApprovedSocket = $ApprovedSocket; Report = $privileged }
+}
+
 function Show-RemoteDockerMenu {
-    $items = @('Quick Docker Health Check','Check Docker & Compose','List Containers','Inspect Container')
+    $items = @('Quick Docker Health Check','Check Docker & Compose','List Containers','Inspect Container','Quick Docker Setup')
     while ($true) {
         $choice = Show-Menu -Title 'DOCKER MANAGEMENT' -Items $items
         if ($choice -eq 0) { return }
@@ -73,11 +98,14 @@ function Show-RemoteDockerMenu {
         Invoke-DevOpsAction {
             $profile = Select-SSHProfile
             if (-not $profile) { return }
+            if ($choice -eq 5) {
+                Show-RemoteDockerSetup -HostAlias $profile.Alias
+                return
+            }
             $options = @{
                 HostAlias = $profile.Alias; Operation = @('Quick','Check','List','List')[$choice - 1]
                 PrepareAuthentication = $true
             }
-            $retryOffered = $false
             $approvedSocket = $null
             while ($true) {
                 $report = Get-RemoteDocker @options
@@ -92,30 +120,11 @@ function Show-RemoteDockerMenu {
                 $list = $report.Checks[0]
                 if ($denied) {
                     Write-Host 'SSH user access: RESTRICTED'
-                    if (-not $denied.SudoSocket -or ($approvedSocket -and $denied.SudoSocket -cne $approvedSocket)) {
-                        Write-Host 'Privileged diagnostic: the original Docker context or local socket could not be matched.'
-                    }
-                    else {
-                        if (-not $retryOffered) {
-                            $retryOffered = $true
-                            Write-Host 'This is a read-only diagnostic. Ubuntu may ask for your sudo password in the terminal.'
-                            if ((Read-Host 'Retry the Docker check with sudo? [y/N]') -match '\A(?:y|yes)\z') {
-                                $approvedSocket = $denied.SudoSocket
-                            }
-                        }
-                        if ($approvedSocket) {
-                            $retry = $options.Clone()
-                            $retry.PrepareAuthentication = $false
-                            $retry.SudoSocket = $approvedSocket
-                            if ($denied.Check -eq 'Containers') { $retry.Operation = 'List' }
-                            $privileged = Get-RemoteDocker @retry
-                            $list = $privileged.Checks[0]
-                            $outcome = if ('DaemonIdentityUnverified' -in $privileged.Checks.Reason) { 'original daemon unverified' }
-                                elseif ($list.Status -in @('OK','EMPTY','PARTIAL')) { 'daemon reachable' }
-                                else { 'read did not complete' }
-                            Write-Host "Privileged diagnostic: $outcome"
-                            Show-RemoteDockerReport $privileged -Privileged -Summary:($choice -eq 1)
-                        }
+                    $retry = Invoke-RemoteDockerDiagnosticRetry -Denied $denied -Options $options `
+                        -ApprovedSocket $approvedSocket -Summary:($choice -eq 1)
+                    if ($retry) {
+                        $approvedSocket = $retry.ApprovedSocket
+                        $list = $retry.Report.Checks[0]
                     }
                 }
                 if ($choice -ne 4 -or $options.Operation -ne 'List' -or $list.Status -notin @('OK','PARTIAL')) { return }
