@@ -68,7 +68,7 @@ function Get-RemoteServerHealth {
     $invalid = @{}
     $message = $null
     try {
-        $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RemoteServerHealth.py'))
+        $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ServerHealth/RemoteServerHealth.py'))
         $scriptText = (Get-RemoteSystemFactsScript) + "`n" + @'
 command -v python3 >/dev/null || exit 127
 if [ "$1" = Quick ]; then

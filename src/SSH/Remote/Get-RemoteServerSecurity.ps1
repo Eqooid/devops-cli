@@ -44,7 +44,7 @@ function Get-RemoteServerSecurity {
     $workerFailure = $null
     if ($workerChecks.Count) {
         try {
-            $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RemoteServerSecurity.py'))
+            $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ServerSecurity/RemoteServerSecurity.py'))
             $options = @{ Checks = $workerChecks; Directory = $DeploymentDirectory; Privileged = $sudo }
             $input64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($options | ConvertTo-Json -Compress)))
             # The only shell argument derived from the path is a Base64 JSON payload.

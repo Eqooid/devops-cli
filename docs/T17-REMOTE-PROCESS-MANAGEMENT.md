@@ -79,7 +79,7 @@ foreach ($suite in $suites) {
     powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
 }
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Remote/RemoteProcess.Tests.ps1 -EnableExit"
-python tests/SSH/Remote/RemoteProcessWorker.Tests.py src/SSH/Remote/RemoteProcess.py
+python tests/SSH/Remote/RemoteProcessWorker.Tests.py src/SSH/Remote/Processes/RemoteProcess.py
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
 git diff --check
 ```

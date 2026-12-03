@@ -10,7 +10,7 @@ function Invoke-RemoteDockerSetup {
         [ValidatePattern('\A[0-9a-f]{64}\z')][string]$ApprovedPlan
     )
 
-    $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RemoteDockerSetup.py'))
+    $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Docker/RemoteDockerSetup.py'))
     $timeout = '180s'
     $interactive = $false
     $script = "exec /usr/bin/python3 -I -B - $Detection <<'DEVOPS_SETUP_PY'`n$worker`nDEVOPS_SETUP_PY"

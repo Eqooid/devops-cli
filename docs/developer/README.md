@@ -23,8 +23,8 @@ execution, system information, and menu integration. See the
 [T14 completion record](testing.md#t14-completion-and-verification) for scope and
 separate documentation checks. Codex did not repeat those live SSH tests.
 
-The complete automated suite still has existing source/test layout and legacy
-reference failures. See [exact historical results](testing.md#observed-results).
+The complete automated suite still has legacy reference failures. See
+[exact historical results](testing.md#observed-results).
 T14 verification does not establish PowerShell 7 support or live acceptance of
 unrelated features.
 

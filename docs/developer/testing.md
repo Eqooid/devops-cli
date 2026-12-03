@@ -63,7 +63,7 @@ foreach ($suite in @(
 }
 $env:DEVOPS_T23_NATIVE_DOCKER = '1'
 try {
-    python -B tests/SSH/Remote/RemoteDockerWorker.Tests.py src/SSH/Remote/RemoteDocker.py
+    python -B tests/SSH/Remote/RemoteDockerWorker.Tests.py src/SSH/Remote/Docker/RemoteDocker.py
 }
 finally { Remove-Item Env:DEVOPS_T23_NATIVE_DOCKER }
 ```
@@ -130,10 +130,10 @@ foreach ($suite in @(
     powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
     if ($LASTEXITCODE) { throw "Suite failed: $suite" }
 }
-python -B tests/SSH/Remote/RemoteDockerSetupWorker.Tests.py src/SSH/Remote/RemoteDockerSetup.py
+python -B tests/SSH/Remote/RemoteDockerSetupWorker.Tests.py src/SSH/Remote/Docker/RemoteDockerSetup.py
 $env:DEVOPS_T23_NATIVE_DOCKER = '1'
 try {
-    python -B tests/SSH/Remote/RemoteDockerWorker.Tests.py src/SSH/Remote/RemoteDocker.py
+    python -B tests/SSH/Remote/RemoteDockerWorker.Tests.py src/SSH/Remote/Docker/RemoteDocker.py
 }
 finally { Remove-Item Env:DEVOPS_T23_NATIVE_DOCKER }
 ```
@@ -170,7 +170,7 @@ foreach ($suite in @(
     powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
     if ($LASTEXITCODE) { throw "Suite failed: $suite" }
 }
-wsl.exe -d Ubuntu --exec python3 -B tests/SSH/Remote/RemoteFileTransferWorker.Tests.py src/SSH/Remote/RemoteFileTransfer.py
+wsl.exe -d Ubuntu --exec python3 -B tests/SSH/Remote/RemoteFileTransferWorker.Tests.py src/SSH/Remote/FileTransfer/RemoteFileTransfer.py
 ```
 
 The optional Windows-to-WSL fixture passed through `Start-DevOpsCLI`, routing
@@ -229,8 +229,8 @@ Python worker fixtures. All 53 PowerShell scripts parsed.
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
-python tests/SSH/Remote/RemoteServerSecurityWorker.Tests.py src/SSH/Remote/RemoteServerSecurity.py
-& 'C:/Program Files/Git/bin/bash.exe' -n src/SSH/Remote/RemoteLogInspection.sh
+python tests/SSH/Remote/RemoteServerSecurityWorker.Tests.py src/SSH/Remote/ServerSecurity/RemoteServerSecurity.py
+& 'C:/Program Files/Git/bin/bash.exe' -n src/SSH/Remote/Logs/RemoteLogInspection.sh
 git diff --check
 ```
 
@@ -259,7 +259,7 @@ missing or restricted tools.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Remote/RemoteNetworkDiagnostics.Tests.ps1 -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
-python tests/SSH/Remote/RemoteNetworkDiagnosticsWorker.Tests.py src/SSH/Remote/RemoteNetworkDiagnostics.py
+python tests/SSH/Remote/RemoteNetworkDiagnosticsWorker.Tests.py src/SSH/Remote/NetworkDiagnostics/RemoteNetworkDiagnostics.py
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
 ```
 
@@ -292,7 +292,7 @@ T18 test file, which passes when run in its own process.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Remote/RemoteServerHealth.Tests.ps1 -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
-python tests/SSH/Remote/RemoteServerHealthWorker.Tests.py src/SSH/Remote/RemoteServerHealth.py
+python tests/SSH/Remote/RemoteServerHealthWorker.Tests.py src/SSH/Remote/ServerHealth/RemoteServerHealth.py
 ```
 
 Local WSL Ubuntu ran the same Bash and Python payloads and returned usable
@@ -474,9 +474,8 @@ $r = Invoke-Pester -Script ./tests -PassThru
 $r | Select-Object TotalCount, PassedCount, FailedCount, SkippedCount
 ```
 
-The complete suite currently fails for repository-layout/API discrepancies.
-Run a single file in a fresh PowerShell process to avoid a failed discovery
-block contaminating subsequent Pester state:
+The recursive run includes legacy suites with imports of deleted SSH scripts.
+Run a single file in a fresh PowerShell process for isolated results:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Key/SSHKey.Tests.ps1 -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
@@ -501,7 +500,7 @@ nonzero in that runner. The normal interactive app process is not a test runner.
 | Location | Coverage and isolation |
 | --- | --- |
 | `tests/Common/Common.Tests.ps1` | Legacy input validation and input trimming; mocks Read-Host |
-| `tests/Common/Structure.Tests.ps1` | Parse all scripts and recursively load src/help; currently broken by misplaced tests and stale function expectations |
+| `tests/Common/Structure.Tests.ps1` | Parse all scripts, then recursively load source definitions and check function help from another directory |
 | `tests/SSH/Config/SSHConfig.Tests.ps1` | File structure, syntax, definitions, source-level backup/ShouldProcess contracts |
 | `tests/SSH/Config/SSHConfig.Integration.Tests.ps1` | Real create/read/update/delete against test-only HOME substitutions; real `ssh -F <fixture> -G`, no login |
 | `tests/SSH/Key/SSHKey.Tests.ps1` | Structure, syntax, definitions, missing-file cases and overwrite refusal using TestDrive |
@@ -516,9 +515,9 @@ discovery to a small compiled recorder for `ssh`; no SSH server is contacted.
 The shell fixtures live below `tests` and cleanup verifies the resolved absolute
 path before recursive deletion.
 
-`src/SSH/Key/SSHKey.Tests.ps1` is a duplicate test artifact outside `tests`.
-It is not loaded by the menu's explicit list. It must not be loaded as a runtime
-function file, but the structure test currently does exactly that.
+The SSH key regression suite lives at `tests/SSH/Key/SSHKey.Tests.ps1`.
+The former copy under `src` was identical and caused nested Pester discovery
+when the structure test loaded the source tree.
 
 The local shell tests use Git Bash on Windows when installed at its expected
 path; otherwise their POSIX cases skip. The executable recorder is specific to

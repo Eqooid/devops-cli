@@ -91,7 +91,7 @@ function Get-RemoteNetworkDiagnostics {
         'TimedOut', 'ConnectionError', 'NoMatch', 'ToolUnavailable', 'Restricted', 'ExecutionError',
         'MalformedOutput', 'Unavailable')
     try {
-        $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RemoteNetworkDiagnostics.py'))
+        $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'NetworkDiagnostics/RemoteNetworkDiagnostics.py'))
         $options = @{ Check = $Check; Destination = $endpoint.Value; Port = $number; Literal = $endpoint.Literal }
         $input64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($options | ConvertTo-Json -Compress)))
         $scriptText = "command -v python3 >/dev/null || exit 127`npython3 -I -B - $input64 <<'DEVOPS_NETWORK_PY'`n$worker`nDEVOPS_NETWORK_PY"

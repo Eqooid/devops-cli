@@ -38,10 +38,8 @@ Get-Help Test-SSHConnection -Full
 ```
 
 Loading an ordinary feature file defines a function without opening a connection.
-Do not recursively dot-source `src/**/*.ps1`: the current tree contains
-`src/SSH/Key/SSHKey.Tests.ps1`, which executes Pester declarations. Do not
-dot-source `devops.ps1` to get only function definitions; it starts the menu
-and sets the caller-scope error preference when dot-sourced.
+Dot-sourcing `devops.ps1` also loads the CLI definitions and sets the caller-scope
+error preference. Direct invocation starts the CLI.
 
 There is no `ConfigPath` option on the current CRUD API. For isolated tests, use
 the established in-memory HOME-reference substitution pattern in

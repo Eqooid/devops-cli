@@ -123,9 +123,8 @@ $result = Invoke-Pester -Script ./tests -PassThru
 $result | Select-Object TotalCount, PassedCount, FailedCount, SkippedCount
 ```
 
-The current tree includes stale legacy tests and a test script under `src` that
-breaks recursive test loading. The complete suite is not green. See
-[testing](docs/developer/testing.md) for exact observed results and isolated runs.
+The recursive suite includes stale references to deleted SSH scripts and
+functions. See [testing](docs/developer/testing.md) for results and isolated runs.
 T14 is **COMPLETE — VERIFIED**: the project owner reported successful manual
 verification of remote command execution, system information, and menu integration
 on Windows PowerShell 5.1 with Windows OpenSSH connecting to Ubuntu, including

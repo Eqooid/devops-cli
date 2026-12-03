@@ -49,7 +49,7 @@ function Get-RemoteDocker {
         SudoFailed = 'Remote sudo was unsuccessful or cancelled.'
     }
 
-    $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RemoteDocker.py')).TrimStart([char]0xfeff)
+    $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Docker/RemoteDocker.py')).TrimStart([char]0xfeff)
     $script = "command -v python3 >/dev/null || exit 127`npython3 - $arguments <<'DEVOPS_DOCKER_PY'`n$worker`nDEVOPS_DOCKER_PY"
     $timeout = '40s'
     if ($SudoSocket) {

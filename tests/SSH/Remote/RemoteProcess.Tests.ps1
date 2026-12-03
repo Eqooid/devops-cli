@@ -88,7 +88,7 @@ Describe 'Remote process contracts' {
     It 'runs kernel identity and signal fixtures without real processes' {
         $python = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $python) { throw 'Python is needed for the fixed-worker unit fixtures.' }
-        & $python.Source (Join-Path $PSScriptRoot 'RemoteProcessWorker.Tests.py') (Join-Path $root 'src/SSH/Remote/RemoteProcess.py') 2>&1 | Out-String | Write-Host
+        & $python.Source (Join-Path $PSScriptRoot 'RemoteProcessWorker.Tests.py') (Join-Path $root 'src/SSH/Remote/Processes/RemoteProcess.py') 2>&1 | Out-String | Write-Host
         $LASTEXITCODE | Should Be 0
     }
 }

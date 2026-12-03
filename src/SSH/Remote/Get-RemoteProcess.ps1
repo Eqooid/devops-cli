@@ -28,7 +28,7 @@ function Invoke-RemoteProcess {
         }
         $arguments += " $Identity"
     }
-    $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'RemoteProcess.py')).TrimStart([char]0xfeff)
+    $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Processes/RemoteProcess.py')).TrimStart([char]0xfeff)
     $script = "command -v python3 >/dev/null || exit 127`npython3 - $arguments <<'DEVOPS_PROCESS_PY'`n$worker`nDEVOPS_PROCESS_PY"
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script.Replace("`r`n", "`n")))
     $command = "timeout 15s bash -c 'source <(printf %s $encoded | base64 -d)'"

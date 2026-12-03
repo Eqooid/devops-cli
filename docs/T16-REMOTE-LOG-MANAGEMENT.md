@@ -14,7 +14,7 @@ Recursive Pester discovery has existing failures documented in the
 
 ## Implementation
 
-- Added `src/SSH/Remote/Get-RemoteLog.ps1`, `RemoteLogInspection.sh`,
+- Added `src/SSH/Remote/Get-RemoteLog.ps1`, `src/SSH/Remote/Logs/RemoteLogInspection.sh`,
   `Show-RemoteLogMenu.ps1` and `tests/SSH/Remote/RemoteLog.Tests.ps1`.
 - Modified `devops.ps1` and `Invoke-SSHCommand.ps1`. Updated README, roadmap,
   user guide, getting started, troubleshooting, developer architecture, function
@@ -101,7 +101,7 @@ table value substituted:
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests -PassThru | Select-Object TotalCount,PassedCount,FailedCount,SkippedCount"
-& 'C:/Program Files/Git/bin/bash.exe' -n src/SSH/Remote/RemoteLogInspection.sh
+& 'C:/Program Files/Git/bin/bash.exe' -n src/SSH/Remote/Logs/RemoteLogInspection.sh
 git diff --check
 ```
 

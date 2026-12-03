@@ -2,7 +2,7 @@
 
 [Developer guide](README.md)
 
-This tree describes the current working tree, including files not yet committed.
+This tree highlights source and test locations.
 
 ```text
 devops-cli/
@@ -35,6 +35,22 @@ devops-cli/
         Get-RemoteService.ps1
         Get-RemoteServiceStatus.ps1
         Invoke-RemoteServiceAction.ps1
+        Docker/
+          RemoteDocker.py
+          RemoteDockerSetup.py
+        FileTransfer/
+          FileTransfer.Windows.cs
+          RemoteFileTransfer.py
+        Logs/
+          RemoteLogInspection.sh
+        NetworkDiagnostics/
+          RemoteNetworkDiagnostics.py
+        Processes/
+          RemoteProcess.py
+        ServerHealth/
+          RemoteServerHealth.py
+        ServerSecurity/
+          RemoteServerSecurity.py
       Connection/
         Test-SSHConnection.ps1
         Connect-SSH.ps1
@@ -43,7 +59,6 @@ devops-cli/
         New-SSHKey.ps1
         Test-SSHKey.ps1
         Install-SSHPublicKey.ps1
-        SSHKey.Tests.ps1
   tests/
     UI/
       Menu.Tests.ps1
@@ -97,17 +112,20 @@ devops-cli/
 | `src/SSH/Key/New-SSHKey.ps1` | Generate a fresh ED25519 pair with interactive passphrase prompt |
 | `src/SSH/Key/Test-SSHKey.ps1` | Derive public material locally and compare a pair |
 | `src/SSH/Key/Install-SSHPublicKey.ps1` | Validate public material and append remotely through an alias |
-| `src/SSH/Key/SSHKey.Tests.ps1` | Duplicate test artifact, not a runtime library; do not dot-source recursively |
 | `src/SSH/Remote/Invoke-SSHCommand.ps1` | Execute a remote command with captured output and exit status |
 | `src/SSH/Remote/Get-RemoteSystemInfo.ps1` | Collect and parse system information through one SSH execution |
 | `src/SSH/Remote/Show-RemoteSystemInfo.ps1` | Display system, memory, root disk, uptime, and retrieval errors |
 
 ## Tests and documentation
 
-The tests directory contains current config/key/installer tests as well as
-legacy tests referencing deleted flat SSH files. `Structure.Tests.ps1`
-recursively dot-sources all `src` scripts, inadvertently loading the misplaced
-test artifact inside a Pester test. This creates nested `Describe`/`It` errors.
+Windows PowerShell loads the remote helper files relative to their calling
+scripts. OpenSSH sends the Bash and standard-library Python 3 workers to Ubuntu
+for execution. Windows downloads compile the File Transfer C# helper at runtime
+with Windows PowerShell's `Add-Type` and .NET Framework.
+
+The remote worker fixtures live alongside their Pester suites in
+`tests/SSH/Remote`. The key regression suite lives in `tests/SSH/Key`.
+The test tree also contains legacy tests referencing deleted flat SSH files.
 See [testing](testing.md) for isolated commands and measured results.
 
 The old flat files `src/SSH/SSHConfig.ps1`, `SSHConnection.ps1`,

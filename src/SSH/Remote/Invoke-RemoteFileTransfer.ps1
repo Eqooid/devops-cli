@@ -138,7 +138,7 @@ function Invoke-RemoteFileTransfer {
                     }
                 }
                 if (-not ('DevOpsFileTransfer' -as [type])) {
-                    Add-Type -Path (Join-Path $PSScriptRoot 'FileTransfer.Windows.cs') -ErrorAction Stop
+                    Add-Type -Path (Join-Path $PSScriptRoot 'FileTransfer/FileTransfer.Windows.cs') -ErrorAction Stop
                 }
             }
             catch { $result.Code = 'StageUnavailable'; return $result }
@@ -147,7 +147,7 @@ function Invoke-RemoteFileTransfer {
         $length = if ($upload) { $local.Length } else { 0 }
         $request = @{ direction = $result.Direction; path = $remotePath; token = $token; overwrite = $overwrite; length = $length }
         $payload = [Convert]::ToBase64String($utf8.GetBytes(($request | ConvertTo-Json -Compress)))
-        $worker = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'RemoteFileTransfer.py')))
+        $worker = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot 'FileTransfer/RemoteFileTransfer.py')))
         # Single-quoted shell literals in a fixed, double-quote-free Windows argv envelope.
         $command = "python3 -I -c 'import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))' $worker $payload"
         $result.Status = 'TransportFailure'

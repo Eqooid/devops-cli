@@ -94,7 +94,7 @@ DEVOPS_HEALTH {"Check":"Storage","Status":"Partial","Measurements":{"Filesystems
     }
     It 'exercises Python interpretation of Linux fixtures' {
         $python = Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1
-        & $python.Source (Join-Path $PSScriptRoot 'RemoteServerHealthWorker.Tests.py') (Join-Path $root 'src/SSH/Remote/RemoteServerHealth.py') |
+        & $python.Source (Join-Path $PSScriptRoot 'RemoteServerHealthWorker.Tests.py') (Join-Path $root 'src/SSH/Remote/ServerHealth/RemoteServerHealth.py') |
             Out-String | Out-Host
         $LASTEXITCODE | Should Be 0
     }

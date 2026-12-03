@@ -142,7 +142,7 @@ function Invoke-RemoteLogInspection {
                     'journal_command=(sudo -p DEVOPS_SUDO_PASSWORD: -- /usr/bin/journalctl)'
             }
             else { $scriptParts += 'privileged=no', 'query_timeout=10s', 'journal_command=(journalctl)' }
-            $scriptParts += Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'RemoteLogInspection.sh')
+            $scriptParts += Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'Logs/RemoteLogInspection.sh')
         }
         elseif ($Sudo) { $scriptParts += 'stty -echo 2>/dev/null || exit 70' }
         $scriptText = (($scriptParts + $Commands + "printf '\nDEVOPS_LOG_END\n'") -join "`n").Replace("`r", '')

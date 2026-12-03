@@ -88,7 +88,7 @@ DEVOPS_NET {"Check":"Listeners","Status":"NoMatch","Reason":"No matching TCP lis
     }
     It 'runs Python outcome and parsing fixtures' {
         $python = Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1
-        & $python.Source (Join-Path $PSScriptRoot 'RemoteNetworkDiagnosticsWorker.Tests.py') (Join-Path $root 'src/SSH/Remote/RemoteNetworkDiagnostics.py') |
+        & $python.Source (Join-Path $PSScriptRoot 'RemoteNetworkDiagnosticsWorker.Tests.py') (Join-Path $root 'src/SSH/Remote/NetworkDiagnostics/RemoteNetworkDiagnostics.py') |
             Out-String | Out-Host
         $LASTEXITCODE | Should Be 0
     }
