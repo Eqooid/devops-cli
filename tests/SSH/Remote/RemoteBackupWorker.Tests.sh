@@ -41,6 +41,14 @@ status() {
 status Success List '' '' '' >/dev/null
 status Success Plan "$id" '' '1.2 rc' "$first" "$other" >/dev/null
 [[ ! -e $store && ! -e $restores ]]
+cat > "$fixture/bin/df" <<'SH'
+#!/usr/bin/env bash
+printf 'Avail IAvail\n0 0\n'
+SH
+chmod 700 "$fixture/bin/df"
+(export PATH="$fixture/bin:$PATH"; status DestinationConflict Plan "$id" '' '' "$first" >/dev/null)
+rm -- "$fixture/bin/df"
+[[ ! -e $store && ! -e $restores ]]
 status InvalidInput Create "$id" '' '' "$first" "$first" >/dev/null
 ln -s -- "$first" "$fixture/link"
 status InvalidInput Create "$id" '' '' "$fixture/link" >/dev/null

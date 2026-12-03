@@ -49,7 +49,7 @@ function Invoke-RemoteBackup {
     $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Backup/RemoteBackup.sh')).Replace("`r`n", "`n")
     $arguments = @($Operation, $BackupId, $RestoreId, $ApplicationVersion) + @($SourcePath)
     # Quote shell arguments as literal data inside the shared Base64 script envelope.
-    $arguments = @($arguments | ForEach-Object { "'" + ([string]$_).Replace("'", "'\''") + "'" })
+    $arguments = @($arguments | ForEach-Object { ConvertTo-RemoteShellLiteral ([string]$_) })
     try {
         $encoded = [Convert]::ToBase64String($encoding.GetBytes("set -- $($arguments -join ' ')`n$worker"))
     }

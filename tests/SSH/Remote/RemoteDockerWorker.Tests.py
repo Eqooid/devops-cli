@@ -37,6 +37,16 @@ class DockerWorkerTests(unittest.TestCase):
         self.assertEqual(containers["Reason"], "DaemonAccessRequired")
         self.run.assert_not_called()
 
+    def test_local_check_without_compose_only_queries_cli_and_daemon(self):
+        self.run.side_effect = [self.cli, self.daemon]
+        cli, daemon = worker.collect("Check", local_daemon=True, skip_compose=True)
+        self.assertEqual((cli["Check"], daemon["Check"]), ("DockerCli", "Daemon"))
+        self.assertTrue(daemon["Observations"]["Accessible"])
+        self.assertEqual([call.args[0][:4] for call in self.run.call_args_list], [
+            ["docker", "--version"],
+            ["docker", "--host", "unix:///var/run/docker.sock", "version"],
+        ])
+
     def test_missing_compose_keeps_daemon_and_empty_list_findings(self):
         self.run.side_effect = [
             self.cli, self.output(error="docker: 'compose' is not a docker command."), self.daemon, self.output(),

@@ -1,5 +1,85 @@
 # Testing
 
+## T24 Deployment Readiness
+
+Run each suite in its own Windows PowerShell 5.1 process with Pester 3.4.0.
+
+```powershell
+foreach ($suite in @(
+    'SSH/Remote/DeploymentPreflight.Tests.ps1'
+    'SSH/Remote/RemoteServerHealth.Tests.ps1'
+    'SSH/Remote/RemoteNetworkDiagnostics.Tests.ps1'
+    'SSH/Remote/RemoteServerSecurity.Tests.ps1'
+    'SSH/Remote/RemoteLog.Tests.ps1'
+    'SSH/Remote/RemoteFileTransfer.Tests.ps1'
+    'SSH/Remote/RemoteDocker.Tests.ps1'
+    'SSH/Remote/RemoteDockerSetup.Tests.ps1'
+    'SSH/Remote/RemoteBackup.Tests.ps1'
+    'UI/Menu.Tests.ps1'
+    'SSH/Agent/SSHAuthentication.Integration.Tests.ps1'
+    'SSH/Config'
+)) {
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
+    if ($LASTEXITCODE) { throw "Suite failed: $suite" }
+}
+```
+
+The focused fixtures cover every gate status, invalid and omitted plan fields,
+SSH failure, incomplete independent reads, mount-specific limits, existing
+target permissions, environment metadata, Docker and optional Compose, blocked
+ordinary daemon access, endpoint failures, port ownership uncertainty, and
+backup applicability. They exercise the real menu and programmatic paths using
+the same evidence and assert that cancellation and invalid plans never contact
+SSH, and that updates use Backup Plan only.
+
+On 2026-12-03, 13 T24 checks and 158 isolated regression checks passed with
+zero failures or skips. Both Bash fixtures and 38 Python checks passed on
+Ubuntu WSL. The Windows native Docker CLI fixture passed all 13 checks.
+Its optional WSL invocation reproduced the starting commit's
+`KeyError: 'Accessible'` in the loopback Docker fixture.
+
+The recursive suite reported 326 passed and three failures using
+`Invoke-Pester -Script ./tests -EnableExit` with Pester 3.4.0. Running the
+same command in a temporary `git archive HEAD` extraction reported 313
+passed and the same three failures. They were missing `Test-SSHClient`
+help and two legacy imports of removed files
+in `RemoteInstall.Tests.ps1` and `SSH.Tests.ps1`.
+
+Run the Bash and existing Python worker fixtures in Ubuntu WSL. The Bash
+commands normalize Windows checkout line endings in temporary copies.
+
+```powershell
+$workerTests = @'
+set -eu
+scratch=$(mktemp -d)
+trap 'rm -f -- "$scratch/preflight.sh" "$scratch/backup.sh"; rmdir -- "$scratch"' EXIT
+tr -d '\r' < src/SSH/Remote/Deployment/RemoteDeploymentPreflight.sh > "$scratch/preflight.sh"
+tr -d '\r' < src/SSH/Remote/Backup/RemoteBackup.sh > "$scratch/backup.sh"
+bash <(tr -d '\r' < tests/SSH/Remote/DeploymentPreflightWorker.Tests.sh) "$scratch/preflight.sh"
+bash <(tr -d '\r' < tests/SSH/Remote/RemoteBackupWorker.Tests.sh) "$scratch/backup.sh"
+python3 -B tests/SSH/Remote/RemoteServerHealthWorker.Tests.py src/SSH/Remote/ServerHealth/RemoteServerHealth.py
+python3 -B tests/SSH/Remote/RemoteNetworkDiagnosticsWorker.Tests.py src/SSH/Remote/NetworkDiagnostics/RemoteNetworkDiagnostics.py
+python3 -B tests/SSH/Remote/RemoteServerSecurityWorker.Tests.py src/SSH/Remote/ServerSecurity/RemoteServerSecurity.py
+python3 -B tests/SSH/Remote/RemoteFileTransferWorker.Tests.py src/SSH/Remote/FileTransfer/RemoteFileTransfer.py
+python3 -B tests/SSH/Remote/RemoteDockerSetupWorker.Tests.py src/SSH/Remote/Docker/RemoteDockerSetup.py
+'@
+($workerTests.Replace([string][char]13, '') + [char]10 + '# End of runner') |
+    wsl.exe -d Ubuntu --exec bash -s
+
+$env:DEVOPS_T23_NATIVE_DOCKER = '1'
+try {
+    python -B tests/SSH/Remote/RemoteDockerWorker.Tests.py src/SSH/Remote/Docker/RemoteDocker.py
+}
+finally { Remove-Item Env:DEVOPS_T23_NATIVE_DOCKER }
+```
+
+On 2026-12-03, scripted menu input selected the real saved `ubuntu-dev` profile
+once and exercised both actions with a first-deployment artifact plan using
+the local README and a proposed directory under `/tmp`. Configuration validation
+passed without connecting. The combined action reported `BLOCKED` when OpenSSH
+timed out. Dependent reads were skipped, so authenticated evidence collection
+and physical keyboard navigation were not verified on that profile.
+
 ## T23b Backup and Recovery
 
 Run the Windows PowerShell 5.1 tests in separate Pester 3.4.0 processes. The

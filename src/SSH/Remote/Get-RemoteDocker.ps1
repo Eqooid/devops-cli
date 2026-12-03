@@ -7,7 +7,8 @@ function Get-RemoteDocker {
         [string]$ContainerId,
         [switch]$PrepareAuthentication,
         [ValidatePattern('\A[0-9a-f]{64}\z')][string]$SudoSocket,
-        [switch]$LocalDaemon
+        [switch]$LocalDaemon,
+        [switch]$SkipCompose
     )
 
     $arguments = $Operation
@@ -20,6 +21,11 @@ function Get-RemoteDocker {
         'Check' { 'DockerCli'; 'Compose'; 'Daemon' }
         'List' { 'Containers' }
         'Inspect' { 'ContainerInspection' }
+    }
+    if ($SkipCompose) {
+        if ($Operation -ne 'Check' -or $SudoSocket) { throw 'Skipping Compose requires an ordinary Check operation.' }
+        $checks = @($checks | Where-Object { $_ -ne 'Compose' })
+        $arguments = "SkipCompose $arguments"
     }
     if ($LocalDaemon) {
         if ($Operation -ne 'Check' -or $SudoSocket) { throw 'Local daemon verification requires an ordinary Check operation.' }

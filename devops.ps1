@@ -80,7 +80,10 @@ $scriptFiles = @(
     (Join-Path $remoteDirectory "Invoke-RemoteDockerSetup.ps1"),
     (Join-Path $remoteDirectory "Show-RemoteDockerMenu.ps1"),
     (Join-Path $remoteDirectory "Invoke-RemoteBackup.ps1"),
-    (Join-Path $remoteDirectory "Show-RemoteBackupMenu.ps1")
+    (Join-Path $remoteDirectory "Show-RemoteBackupMenu.ps1"),
+    (Join-Path $remoteDirectory "Test-DeploymentPlan.ps1"),
+    (Join-Path $remoteDirectory "Invoke-DeploymentPreflight.ps1"),
+    (Join-Path $remoteDirectory "Show-DeploymentMenu.ps1")
 )
 
 foreach ($file in $scriptFiles) {
@@ -595,7 +598,8 @@ function Start-DevOpsCLI {
                 'Server Security Audit',
                 'File Transfer',
                 'Docker Management',
-                'Backup Management'
+                'Backup Management',
+                'Deployment Readiness'
             ) `
             -Root `
             -Descriptions @(
@@ -613,7 +617,8 @@ function Start-DevOpsCLI {
                 'Review firewall, SSH, listeners, and deployment permissions',
                 'Upload or download one file',
                 'Check Docker, Compose, and containers',
-                'Back up, verify, and test-restore selected files'
+                'Back up, verify, and test-restore selected files',
+                'Validate a deployment plan and check Ubuntu readiness'
             )
 
         switch ($choice) {
@@ -665,6 +670,9 @@ function Start-DevOpsCLI {
             }
             "15" {
                 Show-RemoteBackupMenu
+            }
+            "16" {
+                Show-DeploymentMenu
             }
             "0" {
                 Write-Host "Goodbye!"

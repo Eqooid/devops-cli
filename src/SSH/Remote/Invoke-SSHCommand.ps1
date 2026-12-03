@@ -1,3 +1,7 @@
+function ConvertTo-RemoteShellLiteral {
+    param([AllowEmptyString()][string]$Value)
+    "'" + $Value.Replace("'", "'\''") + "'"
+}
 
 function Invoke-SSHCommand {
     [CmdletBinding()]

@@ -123,20 +123,21 @@ def failed(check, reason, **observations):
     return finding(check, status, reason, **observations)
 
 
-def check_docker(local_daemon=False):
+def check_docker(local_daemon=False, skip_compose=False):
     if not shutil.which("docker"):
-        return [
-            failed("DockerCli", "DockerMissing", Available=False),
-            finding("Compose", "SKIPPED", "DockerMissing"),
-            finding("Daemon", "SKIPPED", "DockerMissing"),
-        ]
+        checks = [failed("DockerCli", "DockerMissing", Available=False)]
+        if not skip_compose:
+            checks.append(finding("Compose", "SKIPPED", "DockerMissing"))
+        return checks + [finding("Daemon", "SKIPPED", "DockerMissing")]
     version, error = docker_command("--version")
-    cli = failed("DockerCli", error, Available=True) if error else finding("DockerCli", Available=True, Version=version)
-    version, error = docker_command("compose", "version")
-    compose = failed("Compose", error, Available=False if error == "ComposeMissing" else None) if error else (
-        finding("Compose", Available=True, Version=version)
-    )
-    return [cli, compose, check_daemon(local_daemon=local_daemon)]
+    checks = [failed("DockerCli", error, Available=True) if error else finding("DockerCli", Available=True, Version=version)]
+    if not skip_compose:
+        version, error = docker_command("compose", "version")
+        compose = failed("Compose", error, Available=False if error == "ComposeMissing" else None) if error else (
+            finding("Compose", Available=True, Version=version)
+        )
+        checks.append(compose)
+    return checks + [check_daemon(local_daemon=local_daemon)]
 
 
 def check_daemon(sudo_socket=None, local_daemon=False):
@@ -222,14 +223,15 @@ def inspect_container(container_id, sudo_socket=None):
     return finding("ContainerInspection", **observations)
 
 
-def collect(operation, container_id=None, sudo_socket=None, local_daemon=False):
+def collect(operation, container_id=None, sudo_socket=None, local_daemon=False, skip_compose=False):
     if operation == "Inspect" and not CONTAINER_ID.fullmatch(container_id or ""):
         raise ValueError("Invalid container ID")
     if operation == "List":
         return [list_containers(sudo_socket)]
     if operation == "Inspect":
         return [inspect_container(container_id, sudo_socket)]
-    checks = [check_daemon(sudo_socket)] if sudo_socket else check_docker(local_daemon=local_daemon)
+    checks = [check_daemon(sudo_socket)] if sudo_socket else check_docker(
+        local_daemon=local_daemon, skip_compose=skip_compose)
     if operation == "Quick":
         daemon = checks[-1]
         checks.append(list_containers(sudo_socket) if daemon["Status"] == "OK" else
@@ -247,4 +249,7 @@ if __name__ == "__main__":
         local_daemon = args[0] == "Local"
         if local_daemon:
             args.pop(0)
-        print(json.dumps({"Checks": collect(*args, local_daemon=local_daemon)}))
+        skip_compose = args[0] == "SkipCompose"
+        if skip_compose:
+            args.pop(0)
+        print(json.dumps({"Checks": collect(*args, local_daemon=local_daemon, skip_compose=skip_compose)}))

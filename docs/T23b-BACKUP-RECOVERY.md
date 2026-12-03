@@ -63,7 +63,10 @@ against someone who can modify both it and the payload.
 
 Dot-source `devops.ps1` to load definitions without starting the CLI.
 `Invoke-RemoteBackup` accepts an already selected alias. `Plan` validates a
-selection without writes and returns a proposed ID and location. `Create`
+selection without writes and returns a proposed ID and location. `Plan` also
+checks available bytes against selected file sizes and free inodes against a
+lower bound for files and the manifest. Archive overhead, quotas, and future
+writes remain outside this check. `Create`
 also accepts a caller-chosen ID and validates the selection again. The core
 uses OpenSSH BatchMode by default. An interactive caller can prepare
 authentication at its UI boundary and opt into native SSH prompting using

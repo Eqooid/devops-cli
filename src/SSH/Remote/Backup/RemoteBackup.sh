@@ -261,12 +261,33 @@ case "$action" in
         check_root "$restores"
         valid_text "$application_version" && [[ $# -gt 0 ]] || fail InvalidInput 'Supply at least one file and a printable optional application version.'
         if exists "$backup"; then fail DestinationConflict "Destination already exists: $backup"; fi
+        if ! exists "$store" && [[ ! -w $HOME ]]; then
+            fail AccessRestricted 'The SSH user cannot create the backup store in its home.'
+        fi
         declare -A stamps=()
         for source; do
             check_source "$source"
             [[ -z ${stamps["$source"]+present} ]] || fail InvalidInput "Duplicate source: $source"
             stamps["$source"]=$(source_stamp "$source") || fail AccessRestricted "Cannot inspect source: $source"
         done
+        if [[ $action == Plan ]]; then
+            # Compare only a lower bound. Archive overhead, quota, and future writes remain unverified.
+            capacity_path=$store
+            exists "$store" || capacity_path=$HOME
+            capacity=$(df -B1 --output=avail,iavail -- "$capacity_path" | tail -n 1) &&
+                read -r available inodes <<< "$capacity" &&
+                [[ $available =~ ^[0-9]+$ && $inodes =~ ^[0-9]+$ && ${#available} -le 18 && ${#inodes} -le 18 ]] ||
+                fail Unverified 'Available bytes and inodes for the backup store could not be measured.'
+            for source; do
+                IFS=: read -r device inode mode size remainder <<< "${stamps["$source"]}"
+                [[ $size =~ ^[0-9]+$ && ${#size} -le 18 ]] ||
+                    fail Unverified 'The backup source size could not be evaluated.'
+                (( available >= size )) || fail DestinationConflict 'The backup filesystem lacks space for the selected file sizes.'
+                ((available-=size))
+            done
+            (( inodes > $# && available > 0 )) ||
+                fail DestinationConflict 'The backup filesystem has insufficient free space or inodes for the files and manifest.'
+        fi
         if [[ $action == Create ]]; then
             ensure_root "$store"
             make_stage "$store" "$id" CopyFailure

@@ -5,6 +5,8 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 ## Implemented features
 
+- Deployment Readiness (main menu **16**) validates an explicit plan and runs a
+  read-only Ubuntu readiness gate. [Deployment Readiness guide](docs/user/deployment-readiness.md)
 - Backup Management (main menu **15**) creates and verifies host-local backups
   of selected files and restores them to an isolated directory.
   [Backup Management guide](docs/user/backup-recovery.md)
