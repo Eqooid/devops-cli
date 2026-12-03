@@ -1,5 +1,52 @@
 # Testing
 
+## T23b Backup and Recovery
+
+Run the Windows PowerShell 5.1 tests in separate Pester 3.4.0 processes. The
+Linux fixture uses an isolated home path in a copy of the worker and runs
+without an SSH server.
+
+```powershell
+foreach ($suite in @(
+    'SSH/Remote/RemoteBackup.Tests.ps1'
+    'SSH/Remote/RemoteFileTransfer.Tests.ps1'
+    'UI/Menu.Tests.ps1'
+    'SSH/Agent/SSHAuthentication.Integration.Tests.ps1'
+    'SSH/Remote/RemoteLog.Tests.ps1'
+    'SSH/Remote/RemoteServerSecurity.Tests.ps1'
+    'SSH/Config'
+    'SSH/Remote/RemoteDockerSetup.Tests.ps1'
+)) {
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
+    if ($LASTEXITCODE) { throw "Suite failed: $suite" }
+}
+wsl.exe -d Ubuntu --exec bash tests/SSH/Remote/RemoteBackupWorker.Tests.sh
+wsl.exe -d Ubuntu --exec python3 -B tests/SSH/Remote/RemoteFileTransferWorker.Tests.py src/SSH/Remote/FileTransfer/RemoteFileTransfer.py
+```
+
+The backup worker fixture covers literal paths, matching basenames, modes,
+same-size corruption, malformed manifests, symlinks, source mutation,
+interruption during copy, and destination collisions after validation.
+Run the [live acceptance procedure](../user/backup-recovery.md#live-acceptance)
+for a real Ubuntu OpenSSH profile.
+
+On 2026-12-03, all six T23b Pester checks and 120 focused regression checks
+passed. The Bash worker fixture and all seven file transfer worker checks
+passed on WSL Ubuntu. A separate run of the file transfer suite with
+`DEVOPS_T22_WSL=1` passed all 15 checks.
+
+The live run used scripted menu input through `Start-DevOpsCLI` with real
+OpenSSH to `ubuntu-dev`. All four actions ran successfully. The original,
+archived, and restored hashes matched for both disposable same-basename
+files. Declined previews created no backup or restore. A directory created
+after restore preview kept its sentinel file. Scripted input exercises menu
+routing and prompts without testing physical keyboard navigation.
+
+The [recursive Pester command](#pester-340-commands) reported 313 passed
+and three failed. An archive of the starting commit reported 307 passed and
+the same three failures. These were the missing `Test-SSHClient` help and
+removed flat-file imports in the two legacy SSH suites.
+
 ## T23 Docker Management
 
 Dot-source the CLI and pass an already-selected alias. `Get-RemoteDocker`

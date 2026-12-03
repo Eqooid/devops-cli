@@ -5,6 +5,9 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 ## Implemented features
 
+- Backup Management (main menu **15**) creates and verifies host-local backups
+  of selected files and restores them to an isolated directory.
+  [Backup Management guide](docs/user/backup-recovery.md)
 - Docker Management (main menu **14**) checks Docker CLI and Compose versions,
   daemon access, and container state, health, and published ports through a saved
   SSH profile. Quick Docker Setup previews and installs Docker Engine and Compose

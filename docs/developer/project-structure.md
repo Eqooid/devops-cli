@@ -35,6 +35,10 @@ devops-cli/
         Get-RemoteService.ps1
         Get-RemoteServiceStatus.ps1
         Invoke-RemoteServiceAction.ps1
+        Invoke-RemoteBackup.ps1
+        Show-RemoteBackupMenu.ps1
+        Backup/
+          RemoteBackup.sh
         Docker/
           RemoteDocker.py
           RemoteDockerSetup.py

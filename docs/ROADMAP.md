@@ -14,6 +14,7 @@
 | T22 | [Remote File Transfer](user/file-transfer.md) | COMPLETE — VERIFIED by the project owner on Ubuntu on 2026-12-01 |
 | T23 | [Remote Docker Management](user/remote-docker.md) | COMPLETE — VERIFIED by the project owner on 2026-12-02, including the Quick Docker Health Check sudo retry |
 | T23a | [Quick Docker Setup](user/remote-docker.md#quick-docker-setup) | Implementation complete. Precheck and cancellation verified live on `ubuntu-dev` on 2026-12-03. Live installation and post-install verification are pending. |
+| T23b | [Backup and Recovery Management](T23b-BACKUP-RECOVERY.md) | COMPLETE — VERIFIED on `ubuntu-dev` with disposable files on 2026-12-03. |
 | T24 | Quick Pre-Deployment Check | Future. Uses T23 evidence and applies deployment-strategy requirements. |
 | T25 | Automated Deployment Workflow | Future; user-facing name: Quick Deploy |
 

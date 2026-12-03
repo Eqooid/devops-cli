@@ -18,6 +18,8 @@ function Invoke-SSHCommand {
         [switch]$LogInspection,
         [switch]$LogInspectionSudo,
 
+        [switch]$NoRemoteTerminal,
+
         [scriptblock]$StreamAction
     )
 
@@ -70,7 +72,7 @@ function Invoke-SSHCommand {
         $sshArguments += @("-o", "BatchMode=no")
     }
 
-    if ($LogInspection -or $StreamAction) {
+    if ($LogInspection -or $StreamAction -or $NoRemoteTerminal) {
         $sshArguments += @('-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
             '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
             '-o', 'ControlPath=none', '-e', 'none')
@@ -92,7 +94,7 @@ function Invoke-SSHCommand {
             $exitCode = Invoke-SSHLogTerminal -Executable $sshExecutable.Source -Arguments $sshArguments `
                 -OutputFile $outputFile -ErrorFile $errorFile -TimeoutSeconds $terminalTimeout
         }
-        elseif ($LogInspection) {
+        elseif ($LogInspection -or $NoRemoteTerminal) {
             # Native stderr must not throw before exit inspection in PowerShell 5.1.
             $savedPreference = $ErrorActionPreference
             try {

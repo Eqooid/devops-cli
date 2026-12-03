@@ -25,6 +25,7 @@ The main menu displays:
 12. Server Security Audit
 13. File Transfer
 14. Docker Management
+15. Backup Management
 0. Exit
 
 Up/Down Navigate   Enter Select   Esc/0 Exit

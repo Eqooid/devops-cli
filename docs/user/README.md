@@ -1,5 +1,9 @@
 # User guide
 
+Use main menu **15** for [Backup Management](backup-recovery.md) on a saved Ubuntu
+host. It creates and verifies selected-file backups and restores them to a test
+directory.
+
 Use main menu **14** for read-only [Docker Management](remote-docker.md) on the
 selected Ubuntu server.
 
