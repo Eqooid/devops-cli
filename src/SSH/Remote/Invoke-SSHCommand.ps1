@@ -24,6 +24,8 @@ function Invoke-SSHCommand {
 
         [switch]$NoRemoteTerminal,
 
+        [switch]$QuickDeployTerminal,
+
         [scriptblock]$StreamAction
     )
 
@@ -62,6 +64,11 @@ function Invoke-SSHCommand {
         }
         $terminalTimeout = 30 + [int]$Matches[1]
     }
+    if ($QuickDeployTerminal -and ($BatchMode -or $LogInspection -or $LogInspectionSudo -or $NoRemoteTerminal -or $StreamAction -or
+        $HostAlias -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z' -or
+        $Command -cnotmatch "\Atimeout --foreground --kill-after=3s 900s bash -c 'source <\(printf %s [A-Za-z0-9+/=]+ \| base64 -d\)'\z")) {
+        throw 'Invalid Quick Deploy SSH terminal request.'
+    }
     if ($PrepareAuthentication -and -not $BatchMode) { Initialize-SSHAuthentication -HostAlias $HostAlias }
 
     $sshArguments = @(
@@ -76,14 +83,18 @@ function Invoke-SSHCommand {
         $sshArguments += @("-o", "BatchMode=no")
     }
 
-    if ($LogInspection -or $StreamAction -or $NoRemoteTerminal) {
+    if ($LogInspection -or $StreamAction -or $NoRemoteTerminal -or $QuickDeployTerminal) {
         $sshArguments += @('-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no',
             '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
             '-o', 'ControlPath=none', '-e', 'none')
-        if ($LogInspectionSudo) { $sshArguments += '-tt' } else { $sshArguments += '-T' }
+        if ($LogInspectionSudo -or $QuickDeployTerminal) { $sshArguments += '-tt' } else { $sshArguments += '-T' }
         $sshArguments += '--'
     }
     $sshArguments += $HostAlias, $Command
+
+    if ($QuickDeployTerminal) {
+        return Start-SSHInteractiveProcess -Executable $sshExecutable.Source -Arguments $sshArguments
+    }
 
     if ($StreamAction) {
         return Invoke-SSHStream -Executable $sshExecutable.Source -Arguments $sshArguments -Action $StreamAction
@@ -172,21 +183,28 @@ function Invoke-SSHStream {
     }
 }
 
-function Invoke-SSHLogTerminal {
-    param([string]$Executable, [string[]]$Arguments, [string]$OutputFile, [string]$ErrorFile, [int]$TimeoutSeconds = 150)
+function Start-SSHInteractiveProcess {
+    param([string]$Executable, [string[]]$Arguments, [switch]$CaptureOutput)
 
-    # Like T15 service actions, inherit stdin and use an SSH PTY. Watch its
-    # output for the fixed sudo prompt even when it arrives without a newline.
-    # The inspection command is an ASCII envelope with no embedded double quotes.
+    # Launch in the current console and let OpenSSH read its input directly.
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $Executable
     $start.Arguments = (@($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' ')
     $start.UseShellExecute = $false
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
-    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
-    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
-    $process = [Diagnostics.Process]::Start($start)
+    if ($CaptureOutput) {
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    }
+    [Diagnostics.Process]::Start($start)
+}
+
+function Invoke-SSHLogTerminal {
+    param([string]$Executable, [string[]]$Arguments, [string]$OutputFile, [string]$ErrorFile, [int]$TimeoutSeconds = 150)
+
+    # Watch for the fixed sudo prompt even when it arrives without a newline.
+    $process = Start-SSHInteractiveProcess -Executable $Executable -Arguments $Arguments -CaptureOutput
     $writer = $null
     try {
         $writer = New-Object IO.StreamWriter($OutputFile, $false, [Text.Encoding]::UTF8)

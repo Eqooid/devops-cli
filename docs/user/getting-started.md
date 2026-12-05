@@ -26,7 +26,7 @@ The main menu displays:
 13. File Transfer
 14. Docker Management
 15. Backup Management
-16. Deployment Readiness
+16. Deployment Management
 0. Exit
 
 Up/Down Navigate   Enter Select   Esc/0 Exit

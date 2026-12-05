@@ -87,6 +87,16 @@ Describe 'Docker diagnostics' {
         (Get-RemoteDocker -HostAlias fixture -Operation List).Checks[0].Reason | Should Be InvalidRemoteOutput
     }
 
+    It 'runs the deployment Docker and image checks on the approved terminal socket' {
+        $script:sudoResponse = @{ Checks = @('DockerCli','Compose','Daemon','ImageCache' | ForEach-Object {
+            @{ Check = $_; Status = 'OK'; Observations = @{ Available = $true; Accessible = $true } }
+        }) } | ConvertTo-Json -Compress -Depth 6
+        $result = Get-RemoteDocker fixture -Operation Check -SudoSocket $script:socket -DeploymentImage 'fixture/demo:v1'
+        ($result.Checks.Check -join ',') | Should Be 'DockerCli,Compose,Daemon,ImageCache'
+        $script:operations[0] | Should Be "DeploymentSudo $script:socket 'fixture/demo:v1'"
+        Assert-MockCalled Invoke-SSHCommand -Times 1 -Exactly -Scope It -ParameterFilter { $LogInspectionSudo -and -not $BatchMode }
+    }
+
     It 'returns only approved inspection observations' {
         $report = Get-RemoteDocker -HostAlias fixture -Operation Inspect -ContainerId $script:containerId
         $report.Checks[0].Observations.PublishedPorts[0].HostPort | Should Be '8080'

@@ -1,5 +1,133 @@
 # Testing
 
+## T25 interactive Docker sudo retry
+
+Run the following suite files in separate Windows PowerShell 5.1 processes
+with Pester 3.4.0.
+
+```powershell
+foreach ($suite in @(
+    'SSH/Remote/QuickDeploy.Tests.ps1'
+    'SSH/Remote/DeploymentPreflight.Tests.ps1'
+    'SSH/Remote/RemoteDocker.Tests.ps1'
+    'SSH/Remote/RemoteDockerSetup.Tests.ps1'
+    'SSH/Remote/RemoteFileTransfer.Tests.ps1'
+    'SSH/Remote/RemoteBackup.Tests.ps1'
+    'UI/Menu.Tests.ps1'
+    'SSH/Agent/SSHAuthentication.Integration.Tests.ps1'
+)) {
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
+    if ($LASTEXITCODE) { throw "Suite failed: $suite" }
+}
+```
+
+The eight isolated suites passed 125 checks. The Quick Deploy suite covers
+ordinary access, verified denial, accept, decline, cancel, failed sudo, missing
+or replaced socket evidence, unrelated failures, and the independent deployment
+confirmation. It asserts that subsequent Docker stages retain the approved socket.
+The T24 and T23 suites verify that only the opted-in deployment path uses the
+sudo CLI, Compose, daemon, and image-cache checks.
+
+The local Ubuntu commands passed ten Quick Deploy checks and twelve T23 Docker
+checks. One platform-specific case was skipped in each suite. The Windows
+Compose fixture command in the original T25 section passed nine cases, with
+two Linux-only cases skipped.
+
+```powershell
+wsl.exe -d Ubuntu --exec python3 -B tests/SSH/Remote/QuickDeployWorker.Tests.py src/SSH/Remote/Deployment/RemoteQuickDeploy.py
+wsl.exe -d Ubuntu --exec python3 -B tests/SSH/Remote/RemoteDockerWorker.Tests.py src/SSH/Remote/Docker/RemoteDocker.py
+```
+
+See the [live sudo checks and remaining acceptance](../T25-QUICK-DEPLOY.md#interactive-docker-sudo-retry).
+
+## T25 Quick Deploy
+
+Run from the repository root with Windows PowerShell 5.1 and Pester 3.4.0.
+Each isolated invocation uses a fresh process. The T25 fixtures cover the
+main menu, a single profile selection, confirmation, readiness and image
+blockers, first deployment and update ordering, backup failure, staged
+content changes, lost SSH, and independent image, health and version results.
+
+```powershell
+foreach ($suite in @(
+    'SSH/Remote/QuickDeploy.Tests.ps1'
+    'SSH/Remote/DeploymentPreflight.Tests.ps1'
+    'SSH/Remote/RemoteFileTransfer.Tests.ps1'
+    'SSH/Remote/RemoteDocker.Tests.ps1'
+    'SSH/Remote/RemoteBackup.Tests.ps1'
+    'SSH/Remote/RemoteNetworkDiagnostics.Tests.ps1'
+    'SSH/Remote/RemoteServerSecurity.Tests.ps1'
+    'SSH/Remote/RemoteServerHealth.Tests.ps1'
+    'SSH/Remote/RemoteLog.Tests.ps1'
+    'SSH/Remote/RemoteDockerSetup.Tests.ps1'
+    'UI/Menu.Tests.ps1'
+    'SSH/Agent/SSHAuthentication.Integration.Tests.ps1'
+    'SSH/Config'
+)) {
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/$suite -EnableExit"
+    if ($LASTEXITCODE) { throw "Suite failed: $suite" }
+}
+```
+
+| Suite | Passed |
+| --- | ---: |
+| Quick Deploy | 12 |
+| Deployment Preflight, File Transfer, Docker, Backup | 13, 14, 15, 6 |
+| Network Diagnostics, Server Security, Server Health, Remote Log, Docker Setup | 8, 10, 9, 24, 14 |
+| Menu, SSH Authentication integration, SSH Config | 24, 20, 14 |
+
+The isolated runs passed 183 checks with zero failures or skips. The recursive
+command below passed 338 checks and exited 1 with the three existing failures
+recorded for T24. They are
+the `Test-SSHClient` help assertion and obsolete imports in
+`RemoteInstall.Tests.ps1` and `SSH.Tests.ps1`.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests -EnableExit"
+```
+
+Run the real Compose parser fixture without a Docker daemon. Compose
+v2.31.0-desktop.2 resolved interpolation and returned the same service hash
+from stdin and the saved file. Seven Python cases passed on Windows. The
+case requiring Linux filesystem and project locks was skipped on Windows.
+
+```powershell
+$env:DEVOPS_T25_COMPOSE = '1'
+try {
+    python -B tests/SSH/Remote/QuickDeployWorker.Tests.py src/SSH/Remote/Deployment/RemoteQuickDeploy.py
+}
+finally { Remove-Item Env:DEVOPS_T25_COMPOSE }
+```
+
+Run the Ubuntu WSL fixture group locally. Both Bash fixtures passed. The
+Quick Deploy, File Transfer and Docker worker suites passed 7, 7 and 12 cases.
+The installed Compose fixture was skipped in the Quick Deploy suite, and the
+optional Windows-native case was skipped in the Docker suite.
+
+```powershell
+$workerTests = @'
+set -eu
+scratch=$(mktemp -d)
+trap 'rm -f -- "$scratch/preflight.sh" "$scratch/backup.sh"; rmdir -- "$scratch"' EXIT
+tr -d '\r' < src/SSH/Remote/Deployment/RemoteDeploymentPreflight.sh > "$scratch/preflight.sh"
+tr -d '\r' < src/SSH/Remote/Backup/RemoteBackup.sh > "$scratch/backup.sh"
+bash <(tr -d '\r' < tests/SSH/Remote/DeploymentPreflightWorker.Tests.sh) "$scratch/preflight.sh"
+bash <(tr -d '\r' < tests/SSH/Remote/RemoteBackupWorker.Tests.sh) "$scratch/backup.sh"
+python3 -B tests/SSH/Remote/QuickDeployWorker.Tests.py src/SSH/Remote/Deployment/RemoteQuickDeploy.py
+python3 -B tests/SSH/Remote/RemoteFileTransferWorker.Tests.py src/SSH/Remote/FileTransfer/RemoteFileTransfer.py
+python3 -B tests/SSH/Remote/RemoteDockerWorker.Tests.py src/SSH/Remote/Docker/RemoteDocker.py
+'@
+($workerTests.Replace([string][char]13, '') + [char]10 + '# End of runner') | wsl.exe -d Ubuntu --exec bash -s
+```
+
+The live reachability check used the following read-only command. OpenSSH
+could not resolve `ubuntu-dev`. The separate demo checkout was absent from
+the inspected directories. See the [live acceptance checklist](../T25-QUICK-DEPLOY.md#live-acceptance).
+
+```powershell
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 -o ConnectionAttempts=1 -- ubuntu-dev true
+```
+
 ## T24 Deployment Readiness
 
 Run each suite in its own Windows PowerShell 5.1 process with Pester 3.4.0.

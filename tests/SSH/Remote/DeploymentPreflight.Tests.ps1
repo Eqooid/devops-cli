@@ -59,6 +59,38 @@ Describe 'Deployment preflight' {
         }
     }
 
+    It 'checks Docker and the image cache through the approved sudo socket with ordinary host probes' {
+        $script:plan.Mode = 'Docker'
+        $script:plan.Remove('ArtifactPath')
+        $script:plan.Remove('Runtime')
+        $script:plan.ImageReference = 'fixture/demo:v1'
+        $script:plan.RequireCompose = $true
+        $script:approved = 'a' * 64
+        Mock Get-RemoteDocker {
+            [pscustomobject]@{ Checks = @('DockerCli','Compose','Daemon','ImageCache' | ForEach-Object {
+                [pscustomobject]@{ Check = $_; Status = 'OK'; Observations = @{ Available = $true; Accessible = $true } }
+            }) }
+        }
+        $result = Invoke-DeploymentPreflight selected $script:plan -InteractiveAuthentication -DockerSudoSocket $script:approved
+        ($result.Checks | Where-Object Check -eq Docker.Daemon).Reason | Should Match 'approved sudo mode'
+        ($result.Checks | Where-Object Check -eq Source.ImageCache).Status | Should Be PASS
+        Assert-MockCalled Get-RemoteDocker -Scope It -Times 1 -Exactly -ParameterFilter {
+            $SudoSocket -eq $script:approved -and $DeploymentImage -eq 'fixture/demo:v1' -and -not $LocalDaemon
+        }
+        $encoded = [regex]::Match($script:proposed, 'printf %s ([A-Za-z0-9+/=]+)').Groups[1].Value
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded)) | Should Not Match 'fixture/demo:v1'
+        (Invoke-DeploymentPreflight selected $script:plan -DockerSudoSocket $script:approved).Status | Should Be BLOCKED
+
+        $result = Invoke-DeploymentPreflight selected $script:plan -DockerSudoSocket $script:approved -QuickDeployDockerCheck {
+            [pscustomobject]@{ Checks = @('DockerCli','Compose','Daemon','ImageCache' | ForEach-Object {
+                [pscustomobject]@{ Check = $_; Status = 'OK'; Observations = @{ Available = $true; Accessible = $true } }
+            }) }
+        }
+        ($result.Checks | Where-Object Check -eq Docker.Daemon).Status | Should Be PASS
+        ($result.Checks | Where-Object Check -eq Source.ImageCache).Status | Should Be PASS
+        Assert-MockCalled Get-RemoteDocker -Scope It -Times 1 -Exactly
+    }
+
     It 'validates a ready artifact plan, uses one SSH alias, and safely quotes the literal path' {
         $result = Invoke-DeploymentPreflight selected $script:plan
         $result.Status | Should Be 'READY'

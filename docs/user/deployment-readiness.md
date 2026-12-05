@@ -1,12 +1,14 @@
 # Deployment readiness
 
-Open **16 → Deployment Readiness** in the main menu.
+Open **16 → Deployment Management** in the main menu.
 
 1. **Quick Pre-Deployment Check** selects one saved Ubuntu SSH profile, validates
    the plan locally, and collects evidence as the selected SSH user.
 2. **Validate Deployment Configuration** collects and validates the same plan
    locally. A valid configuration still needs a server readiness check.
-3. **0 / Esc** returns to the previous menu. Backing out of SSH profile selection
+3. **[Quick Deploy](quick-deploy.md)** deploys and verifies a single HTTP service.
+
+**0 / Esc** returns to the previous menu. Backing out of SSH profile selection
    or having no saved profiles ends the check before any SSH command.
 
 ## Plan inputs

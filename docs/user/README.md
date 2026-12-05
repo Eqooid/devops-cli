@@ -1,7 +1,7 @@
 # User guide
 
-Use main menu **16** for [Deployment Readiness](deployment-readiness.md) and
-local deployment configuration validation.
+Use main menu **16** for [Quick Deploy](quick-deploy.md), [Deployment
+Readiness](deployment-readiness.md), and local deployment configuration validation.
 
 Use main menu **15** for [Backup Management](backup-recovery.md) on a saved Ubuntu
 host. It creates and verifies selected-file backups and restores them to a test

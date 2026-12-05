@@ -30,12 +30,13 @@ function Get-DeploymentReadiness {
 }
 
 function Invoke-DeploymentProbe {
-    param([string]$HostAlias, $Inputs, [switch]$InteractiveAuthentication)
+    param([string]$HostAlias, $Inputs, [switch]$InteractiveAuthentication, [switch]$SkipOrdinaryImage)
 
     $worker = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Deployment/RemoteDeploymentPreflight.sh'))
     $stage = if ($Inputs.Deployment -eq 'First') { 'First' } else { 'Update' }
     $create = if ($Inputs.AllowCreateTarget) { 'yes' } else { 'no' }
-    $arguments = @($Inputs.TargetDirectory, $stage, $create, $Inputs.Runtime, $Inputs.ImageReference) + $Inputs.EnvironmentFiles
+    $image = if (-not $SkipOrdinaryImage) { $Inputs.ImageReference }
+    $arguments = @($Inputs.TargetDirectory, $stage, $create, $Inputs.Runtime, $image) + $Inputs.EnvironmentFiles
     $literals = @($arguments | ForEach-Object { ConvertTo-RemoteShellLiteral ([string]$_) })
     $scriptText = ("set -- $($literals -join ' ')" + [char]10 + $worker).Replace([string][char]13, '')
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($scriptText))
@@ -160,7 +161,8 @@ function Get-DeploymentMaintenanceFindings {
 }
 
 function Get-DeploymentCollectorFindings {
-    param([string]$HostAlias, $Inputs, [bool]$Connected, [switch]$InteractiveAuthentication, $Unavailable, [string]$DestinationState)
+    param([string]$HostAlias, $Inputs, [bool]$Connected, [switch]$InteractiveAuthentication, $Unavailable, [string]$DestinationState,
+        [string]$DockerSudoSocket, [scriptblock]$QuickDeployDockerCheck)
 
     $options = @{ HostAlias = $HostAlias; PrepareAuthentication = $InteractiveAuthentication }
     $health = Invoke-DeploymentRead $Connected { Get-RemoteServerHealth @options -Check Quick }
@@ -249,7 +251,15 @@ function Get-DeploymentCollectorFindings {
     }
 
     if ($Inputs.Mode -eq 'Docker') {
-        $docker = Invoke-DeploymentRead $Connected { Get-RemoteDocker @options -Operation Check -LocalDaemon -SkipCompose:(-not $Inputs.RequireCompose) }
+        $docker = Invoke-DeploymentRead $Connected {
+            if ($QuickDeployDockerCheck) {
+                & $QuickDeployDockerCheck
+            } elseif ($DockerSudoSocket) {
+                Get-RemoteDocker @options -Operation Check -SudoSocket $DockerSudoSocket -DeploymentImage $Inputs.ImageReference
+            } else {
+                Get-RemoteDocker @options -Operation Check -LocalDaemon -SkipCompose:(-not $Inputs.RequireCompose)
+            }
+        }
         foreach ($name in @('DockerCli','Daemon','Compose')) {
             if ($name -eq 'Compose' -and -not $Inputs.RequireCompose) {
                 New-DeploymentFinding Docker.Compose $false 'NOT APPLICABLE' 'The Docker plan does not require Compose.'
@@ -258,7 +268,8 @@ function Get-DeploymentCollectorFindings {
             $finding = $docker.Checks | Where-Object Check -eq $name
             $verified = $finding.Status -eq 'OK' -and $(if ($name -eq 'Daemon') { $finding.Observations.Accessible -eq $true } else { $finding.Observations.Available -eq $true })
             if ($verified) {
-                New-DeploymentFinding "Docker.$name" $true PASS 'T23 verified access as the ordinary SSH deploy account.' $finding
+                $mode = if ($DockerSudoSocket) { 'in the approved sudo mode on the verified local socket' } else { 'as the ordinary SSH deploy account' }
+                New-DeploymentFinding "Docker.$name" $true PASS "T23 verified access $mode." $finding
             } else {
                 $reason = if ($finding.Message) { $finding.Message } else { "T23 $name evidence is unavailable. $Unavailable" }
                 $next = switch ($finding.Reason) {
@@ -268,6 +279,15 @@ function Get-DeploymentCollectorFindings {
                 }
                 $status = if ($finding.Reason -in @('DockerMissing','ComposeMissing')) { 'FAIL' } else { 'UNVERIFIED' }
                 New-DeploymentFinding "Docker.$name" $true $status $reason $finding $next
+            }
+        }
+        if ($DockerSudoSocket) {
+            $cache = $docker.Checks | Where-Object Check -eq ImageCache
+            if ($cache.Status -eq 'OK') {
+                New-DeploymentFinding Source.ImageCache $true PASS 'The image resolved on the verified local daemon in the approved sudo mode.' $cache
+            } else {
+                $reason = if ($cache.Message) { $cache.Message } else { "The sudo image-cache check was unavailable. $Unavailable" }
+                New-DeploymentFinding Source.ImageCache $true UNVERIFIED $reason $cache
             }
         }
     } else { New-DeploymentFinding Docker $false 'NOT APPLICABLE' 'The artifact plan uses its own runtime.' }
@@ -285,7 +305,9 @@ function Invoke-DeploymentPreflight {
     param(
         [Parameter(Mandatory=$true)][AllowEmptyString()][string]$HostAlias,
         [System.Collections.IDictionary]$Plan,
-        [switch]$InteractiveAuthentication
+        [switch]$InteractiveAuthentication,
+        [ValidatePattern('\A[0-9a-f]{64}\z')][string]$DockerSudoSocket,
+        [scriptblock]$QuickDeployDockerCheck
     )
 
     $started = [DateTimeOffset]::UtcNow
@@ -298,14 +320,19 @@ function Invoke-DeploymentPreflight {
         foreach ($issue in $validation.Issues) {
             New-DeploymentFinding "Configuration.$($issue.Field)" $true FAIL $issue.Reason $null "Correct $($issue.Field) and rerun validation."
         }
+        if (($QuickDeployDockerCheck -and -not $DockerSudoSocket) -or
+            ($DockerSudoSocket -and (-not ($InteractiveAuthentication -or $QuickDeployDockerCheck) -or
+                $validation.Inputs.Mode -ne 'Docker' -or -not $validation.Inputs.RequireCompose))) {
+            New-DeploymentFinding Configuration.DockerSudo $true FAIL 'Docker sudo preflight requires an approved interactive Compose deployment.'
+        }
     )
-    if (-not ($aliasValid -and $validation.Valid)) {
+    if (-not ($aliasValid -and $validation.Valid) -or $checks.Check -contains 'Configuration.DockerSudo') {
         return Get-DeploymentReadiness $HostAlias $validation.Summary $checks $started
     }
 
     $inputs = $validation.Inputs
     if ($InteractiveAuthentication) { Initialize-SSHAuthentication -HostAlias $HostAlias }
-    $probe = Invoke-DeploymentRead $true { Invoke-DeploymentProbe $HostAlias $inputs -InteractiveAuthentication:$InteractiveAuthentication }
+    $probe = Invoke-DeploymentRead $true { Invoke-DeploymentProbe $HostAlias $inputs -InteractiveAuthentication:$InteractiveAuthentication -SkipOrdinaryImage:([bool]$DockerSudoSocket) }
     $connected = $probe.Frames.SSH.State -eq 'OK' -and $probe.Frames.SSH.Data -cmatch '\A[0-9]{1,10}\z'
     $unavailable = if (-not $connected) { 'SSH command execution was not verified.' } else { '' }
     $frames = if ($connected) { $probe.Frames } else { @{} }
@@ -314,10 +341,12 @@ function Invoke-DeploymentPreflight {
             New-DeploymentFinding Source.Artifact $true PASS 'The local artifact is a readable regular file.' @{ Bytes = $inputs.ArtifactBytes }
         } else {
             New-DeploymentFinding Source.ImageReference $true PASS 'The image reference passed local syntax validation.'
-            if ($frames.ImageCache.State -eq 'OK') {
-                New-DeploymentFinding Source.ImageCache $false PASS 'The image reference resolved in the local Docker engine cache.'
-            } else {
-                New-DeploymentFinding Source.ImageCache $false UNVERIFIED "The image was not verified in the local engine cache. Registry availability and pull authorization were not tested. $unavailable" $null 'Verify image availability for the approved deployment.'
+            if (-not $DockerSudoSocket) {
+                if ($frames.ImageCache.State -eq 'OK') {
+                    New-DeploymentFinding Source.ImageCache $false PASS 'The image reference resolved in the local Docker engine cache.'
+                } else {
+                    New-DeploymentFinding Source.ImageCache $false UNVERIFIED "The image was not verified in the local engine cache. Registry availability and pull authorization were not tested. $unavailable" $null 'Verify image availability for the approved deployment.'
+                }
             }
         }
         if ($connected) {
@@ -334,7 +363,7 @@ function Invoke-DeploymentPreflight {
             New-DeploymentFinding SSH $true UNVERIFIED $reason @{ ExitCode = $probe.ExitCode; SshFailure = $probe.SshFailure } 'Verify network access, host trust, authentication and required Ubuntu shell tooling.'
         }
         Get-DeploymentHostFindings $inputs $frames $unavailable
-        Get-DeploymentCollectorFindings $HostAlias $inputs $connected -InteractiveAuthentication:$InteractiveAuthentication -Unavailable $unavailable -DestinationState $frames.Destination.State
+        Get-DeploymentCollectorFindings $HostAlias $inputs $connected -InteractiveAuthentication:$InteractiveAuthentication -Unavailable $unavailable -DestinationState $frames.Destination.State -DockerSudoSocket $DockerSudoSocket -QuickDeployDockerCheck $QuickDeployDockerCheck
         if ($inputs.Deployment -eq 'First') {
             if ($frames.FirstState.State -in @('Absent','Empty')) {
                 New-DeploymentFinding Backup $false 'NOT APPLICABLE' 'The first deployment target was verified empty or absent.'

@@ -5,8 +5,9 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 ## Implemented features
 
-- Deployment Readiness (main menu **16**) validates an explicit plan and runs a
-  read-only Ubuntu readiness gate. [Deployment Readiness guide](docs/user/deployment-readiness.md)
+- Deployment Management (main menu **16**) includes Quick Deploy for one stateless
+  HTTP service, the Ubuntu readiness gate, and local plan validation.
+  [Quick Deploy guide](docs/user/quick-deploy.md) · [Deployment Readiness guide](docs/user/deployment-readiness.md)
 - Backup Management (main menu **15**) creates and verifies host-local backups
   of selected files and restores them to an isolated directory.
   [Backup Management guide](docs/user/backup-recovery.md)
@@ -53,8 +54,8 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 - View remote hostname, OS, kernel, CPU, RAM, root disk usage, and uptime through
   one SSH execution using main menu **5 — Remote System Information**.
 
-Remote package installation is limited to Quick Docker Setup. Deployment,
-general-purpose provisioning, key deletion, and automatic SSH server
+Remote package installation is limited to Quick Docker Setup.
+General-purpose provisioning, key deletion, and automatic SSH server
 configuration are outside the current feature set.
 
 ## Requirements and quick start
@@ -120,7 +121,7 @@ T15b is **IMPLEMENTED — PENDING MANUAL ACCEPTANCE**. Its 65 new tests and 118
 existing feature checks pass in isolated processes; full-suite discovery still
 has pre-existing failures. See the [implementation report, exact commands and
 manual checklist](docs/T15b-SSH-AGENT-MANAGEMENT.md) and [roadmap](docs/ROADMAP.md).
-T25 remains Quick Deploy. See the [T17 report](docs/T17-REMOTE-PROCESS-MANAGEMENT.md).
+T25 Quick Deploy has fixture coverage. See [T25 verification](docs/T25-QUICK-DEPLOY.md#verification).
 
 ```powershell
 Import-Module Pester -RequiredVersion 3.4.0

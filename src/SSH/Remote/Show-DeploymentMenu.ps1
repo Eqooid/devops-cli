@@ -74,15 +74,16 @@ function Show-DeploymentPreflight {
 
 function Show-DeploymentMenu {
     while ($true) {
-        $choice = Show-Menu -Title 'DEPLOYMENT READINESS' -Items @(
-            'Quick Pre-Deployment Check', 'Validate Deployment Configuration'
+        $choice = Show-Menu -Title 'DEPLOYMENT MANAGEMENT' -Items @(
+            'Quick Pre-Deployment Check', 'Validate Deployment Configuration', 'Quick Deploy'
         )
         if ($choice -eq 0) { return }
-        if ($choice -notin @(1, 2)) { continue }
+        if ($choice -notin @(1, 2, 3)) { continue }
         Invoke-DevOpsAction {
-            if ($choice -eq 1) {
+            if ($choice -in @(1, 3)) {
                 $profile = Select-SSHProfile
                 if (-not $profile) { return }
+                if ($choice -eq 3) { Show-QuickDeployAction $profile.Alias; return }
                 $plan = Read-DeploymentPlan
                 Show-DeploymentPreflight (Invoke-DeploymentPreflight -HostAlias $profile.Alias -Plan $plan -InteractiveAuthentication)
             }
@@ -95,6 +96,43 @@ function Show-DeploymentMenu {
                     }
                 }
             }
+        }
+    }
+}
+
+function Show-QuickDeployAction {
+    param([string]$HostAlias)
+
+    $plan = @{
+        ComposeFile = Read-Host 'Local Compose file'
+        TargetDirectory = Read-Host 'Canonical absolute Ubuntu deployment directory'
+        Project = Read-Host 'Stable Compose project name'
+        Service = Read-Host 'Expected Compose service'
+        Image = Read-Host 'Prebuilt Docker image with explicit tag or digest'
+        HealthPath = Read-Host 'HTTP health path on the published port (example /health)'
+        VersionPath = Read-Host 'HTTP version path (example /version, Enter to omit)'
+    }
+    if ($plan.VersionPath) { $plan.ExpectedVersion = Read-Host 'Expected version response body' }
+    $result = Invoke-QuickDeploy -HostAlias $HostAlias -Plan $plan -InteractiveAuthentication -PresentPreflight {
+        param($preflight)
+        Show-DeploymentPreflight $preflight
+    } -ApproveDockerSudo {
+        param($target)
+        Write-Host "Docker access as the SSH account is restricted on $target. Ubuntu will prompt here if it needs your sudo password. Quick Deploy will ask separately before making deployment changes."
+        $choice = Read-Host 'Retry Docker operations with sudo? [y/N]'
+        if ($choice -match '\A(?:y|yes)\z') { $true }
+        elseif ($choice -match '\A(?:n|no)\z') { $false }
+    } -ConfirmDeployment {
+        param($preview, [scriptblock]$readTerminalConfirmation)
+        $preview | Format-List | Out-Host
+        if ($readTerminalConfirmation) { & $readTerminalConfirmation }
+        else { Read-DeploymentChoice 'Approve the displayed Quick Deploy and its remote writes?' }
+    }
+    $result | Select-Object -Property * -ExcludeProperty Preflight, Health, Version, Observation | Format-List | Out-Host
+    foreach ($name in @('Health', 'Version', 'Observation')) {
+        if ($result.$name) {
+            Write-Host $name
+            $result.$name | Format-List | Out-Host
         }
     }
 }

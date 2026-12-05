@@ -8,7 +8,8 @@ function Get-RemoteDocker {
         [switch]$PrepareAuthentication,
         [ValidatePattern('\A[0-9a-f]{64}\z')][string]$SudoSocket,
         [switch]$LocalDaemon,
-        [switch]$SkipCompose
+        [switch]$SkipCompose,
+        [string]$DeploymentImage
     )
 
     $arguments = $Operation
@@ -31,13 +32,22 @@ function Get-RemoteDocker {
         if ($Operation -ne 'Check' -or $SudoSocket) { throw 'Local daemon verification requires an ordinary Check operation.' }
         $arguments = "Local $arguments"
     }
-    if ($SudoSocket) {
+    if ($DeploymentImage) {
+        if (-not $SudoSocket -or $Operation -ne 'Check' -or
+            $DeploymentImage -cnotmatch '\A[A-Za-z0-9\[][A-Za-z0-9_./@:\[\]-]{0,511}\z') {
+            throw 'Deployment image checks require the approved local sudo socket and an image reference.'
+        }
+        $checks = @('DockerCli','Compose','Daemon','ImageCache')
+        $arguments = "DeploymentSudo $SudoSocket $(ConvertTo-RemoteShellLiteral $DeploymentImage)"
+    }
+    elseif ($SudoSocket) {
         $checks = @($checks | Where-Object { $_ -notin @('DockerCli','Compose') })
         $arguments = "Sudo $SudoSocket $arguments"
     }
     $messages = @{
         DockerMissing = 'The Docker CLI is missing from the SSH user PATH.'
         ComposeMissing = 'The Docker Compose plugin is unavailable.'
+        ImageUnavailable = 'The intended image was unavailable on the verified local daemon.'
         PermissionDenied = 'Docker denied access for the selected SSH user.'
         DaemonConnectionFailed = 'The Docker CLI could not connect to the daemon.'
         DaemonAccessRequired = 'Container queries require verified Docker daemon access.'

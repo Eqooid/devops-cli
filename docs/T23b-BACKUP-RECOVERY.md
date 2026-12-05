@@ -72,8 +72,9 @@ uses OpenSSH BatchMode by default. An interactive caller can prepare
 authentication at its UI boundary and opt into native SSH prompting using
 `-InteractiveAuthentication`.
 
-After deployment confirmation and before modifying application files, a future
-Quick Deploy workflow can use the following gate.
+After deployment confirmation and before modifying application files,
+[Quick Deploy](T25-QUICK-DEPLOY.md) uses this creation gate, independently calls
+`Verify`, and compares the archived Compose bytes with the approved previous file.
 
 ```powershell
 $backupId = [guid]::NewGuid().ToString('N')

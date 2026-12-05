@@ -15,6 +15,8 @@ import time
 CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 LOCAL_SOCKET = "/var/run/docker.sock"
 LOCAL_HOST = "unix://" + LOCAL_SOCKET
+DAEMON_CONNECTION_ERROR = re.compile(r"cannot connect|connection refused|connection reset|dial (?:unix|tcp)|error during connect|\bis the docker daemon running\b")
+IMAGE_NOT_FOUND = re.compile(r"\bno such (?:image|object)\b")
 LIST_FORMAT = '{"Id":{{json .ID}},"Name":{{json .Names}},"Image":{{json .Image}},"State":{{json .State}}}'
 HEALTH_FIELDS = (
     '"Health":{{with (index .State "Health")}}{{json (index . "Status")}}{{else}}null{{end}},'
@@ -64,7 +66,12 @@ def local_socket_denied(identity, pinned):
     return False
 
 
-def docker_command(*args, sudo_socket=None, local_daemon=False):
+def deployment_sudo_command():
+    return ["/usr/bin/sudo", "-H", "-p", "DEVOPS_SUDO_PASSWORD:", "--", "/usr/bin/docker",
+            "--config", "/root/.docker", "--host", LOCAL_HOST]
+
+
+def docker_command(*args, sudo_socket=None, local_daemon=False, deployment=False):
     command = ["docker"]
     if local_daemon:
         command += ["--host", LOCAL_HOST]
@@ -74,12 +81,15 @@ def docker_command(*args, sudo_socket=None, local_daemon=False):
         # A CLI --host flag selects the default context and overrides login defaults.
         command = ["/usr/bin/sudo", "-p", "DEVOPS_SUDO_PASSWORD:", "--",
                    "/usr/bin/docker", "--host", LOCAL_HOST]
+        if deployment:
+            command = deployment_sudo_command()
     daemon_read = args[0] in ("version", "container")
     identity = socket_identity() if daemon_read and not sudo_socket else None
     try:
+        environment = {key: os.environ[key] for key in ('PATH', 'HOME') if key in os.environ} if deployment else dict(os.environ)
         completed = subprocess.run(
             command + list(args), capture_output=True, encoding="utf-8", errors="replace",
-            timeout=45 if sudo_socket else 5, env=dict(os.environ, LC_ALL="C", NO_COLOR="1"),
+            timeout=45 if sudo_socket else 5, env=dict(environment, LC_ALL="C", NO_COLOR="1"),
         )
     except FileNotFoundError:
         return "", "SudoFailed" if sudo_socket else "DockerMissing"
@@ -103,10 +113,12 @@ def docker_command(*args, sudo_socket=None, local_daemon=False):
         if identity and local_socket_denied(identity, local_daemon):
             return output, ("PermissionDenied", identity)
         return output, "PermissionDenied"
-    if re.search(r"cannot connect|connection refused|connection reset|dial (?:unix|tcp)|error during connect|\bis the docker daemon running\b", diagnostic):
+    if DAEMON_CONNECTION_ERROR.search(diagnostic):
         return output, "DaemonConnectionFailed"
     if args[:2] == ("container", "inspect") and re.search(r"no such (?:container|object)", diagnostic):
         return output, "ContainerMissing"
+    if deployment and args[:2] == ("image", "inspect") and IMAGE_NOT_FOUND.search(diagnostic):
+        return output, "ImageUnavailable"
     return output, "CommandFailed"
 
 
@@ -146,6 +158,27 @@ def check_daemon(sudo_socket=None, local_daemon=False):
     if not error and not version:
         error = "InvalidDockerOutput"
     return failed("Daemon", error) if error else finding("Daemon", Accessible=True)
+
+
+def deployment_checks(sudo_socket, image, run=None):
+    if run is None:
+        def run(*args):
+            return docker_command(*args, sudo_socket=sudo_socket, deployment=True)
+
+    result = []
+    unavailable = None
+    for name, args in (('DockerCli', ('--version',)), ('Compose', ('compose', 'version')),
+                       ('Daemon', ('version', '--format', '{{.Server.Version}}')),
+                       ('ImageCache', ('image', 'inspect', '--format', '{{.Id}}', '--', image))):
+        output, reason = ('', unavailable) if unavailable else run(*args)
+        if reason in ('SudoFailed', 'DaemonIdentityUnverified', 'TimedOut'):
+            unavailable = reason
+        valid = re.fullmatch(r'sha256:[a-f0-9]{64}', output) if name == 'ImageCache' else bool(output)
+        if reason or not valid:
+            result.append(failed(name, reason or 'InvalidDockerOutput'))
+        else:
+            result.append(finding(name, Available=True, Accessible=True))
+    return result
 
 
 def health(row):
@@ -241,6 +274,9 @@ def collect(operation, container_id=None, sudo_socket=None, local_daemon=False, 
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args[0] == 'DeploymentSudo':
+        print("\nDEVOPS_DOCKER " + json.dumps({"Checks": deployment_checks(args[1], args[2])}))
+        sys.exit(0)
     sudo_socket = args.pop(1) if args[0] == "Sudo" else None
     if sudo_socket:
         args.pop(0)

@@ -52,15 +52,15 @@ path or its existing parent. Valid early findings survive later collector
 failures. If SSH execution cannot be established, dependent reads are skipped
 and marked unverified.
 
-## T25 Quick Deploy handoff
+## T25 Quick Deploy integration
 
-Keep the exact plan and alias used for the report. T25 should review the
-structured gate and blocker reasons, then ask the operator to confirm the
-deployment before any mutation. Treat the completion timestamp as a snapshot
-and recheck conditions that may have changed. When a backup is required, T25
-must create and verify it on the same host using the approved plan's exact
-files before performing the approved deployment. T23b's Plan result confirms
-readiness observations and reserves no archive. See [T23b integration](T23b-BACKUP-RECOVERY.md#quick-deploy-integration).
+Quick Deploy derives the first or update plan from Docker and destination
+evidence, calls `Invoke-DeploymentPreflight` on the selected alias, and gates
+confirmation on the structured findings. T25 uses T24's free-port check for a
+first deployment or an update to a new port. On an update, T25 verifies the
+existing port directly against the running Compose service and keeps its IPv4
+binding when reusing the port. T23b's Plan
+result reserves no archive. See the [T25 integration notes](T25-QUICK-DEPLOY.md).
 
 See [testing](developer/testing.md#t24-deployment-readiness) for fixture and
 live results.

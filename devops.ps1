@@ -83,6 +83,7 @@ $scriptFiles = @(
     (Join-Path $remoteDirectory "Show-RemoteBackupMenu.ps1"),
     (Join-Path $remoteDirectory "Test-DeploymentPlan.ps1"),
     (Join-Path $remoteDirectory "Invoke-DeploymentPreflight.ps1"),
+    (Join-Path $remoteDirectory "Invoke-QuickDeploy.ps1"),
     (Join-Path $remoteDirectory "Show-DeploymentMenu.ps1")
 )
 
@@ -599,7 +600,7 @@ function Start-DevOpsCLI {
                 'File Transfer',
                 'Docker Management',
                 'Backup Management',
-                'Deployment Readiness'
+                'Deployment Management'
             ) `
             -Root `
             -Descriptions @(
