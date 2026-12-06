@@ -286,8 +286,13 @@ function Get-DeploymentCollectorFindings {
             if ($cache.Status -eq 'OK') {
                 New-DeploymentFinding Source.ImageCache $true PASS 'The image resolved on the verified local daemon in the approved sudo mode.' $cache
             } else {
-                $reason = if ($cache.Message) { $cache.Message } else { "The sudo image-cache check was unavailable. $Unavailable" }
-                New-DeploymentFinding Source.ImageCache $true UNVERIFIED $reason $cache
+                if ($cache.Reason -ceq 'ImageUnavailable') {
+                    New-DeploymentFinding Source.ImageCache $true FAIL "The approved local daemon is missing the prebuilt image '$($Inputs.ImageReference)'." $cache 'Make the prebuilt image available on that daemon and retry.'
+                } else {
+                    $reason = if ($cache.Message) { $cache.Message } elseif ($docker.FailureMessage) { $docker.FailureMessage }
+                        else { "The sudo image-cache check was unavailable. $Unavailable" }
+                    New-DeploymentFinding Source.ImageCache $true UNVERIFIED $reason $cache 'Verify SSH and Docker access in the approved mode, then retry the image check.'
+                }
             }
         }
     } else { New-DeploymentFinding Docker $false 'NOT APPLICABLE' 'The artifact plan uses its own runtime.' }

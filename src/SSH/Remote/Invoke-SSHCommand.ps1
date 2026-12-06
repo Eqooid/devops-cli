@@ -88,6 +88,8 @@ function Invoke-SSHCommand {
             '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
             '-o', 'ControlPath=none', '-e', 'none')
         if ($LogInspectionSudo -or $QuickDeployTerminal) { $sshArguments += '-tt' } else { $sshArguments += '-T' }
+        # A command-only batch relay must leave console input to the attached SSH terminal.
+        if ($NoRemoteTerminal -and $BatchMode -and -not $StreamAction) { $sshArguments += '-n' }
         $sshArguments += '--'
     }
     $sshArguments += $HostAlias, $Command

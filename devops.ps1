@@ -84,6 +84,7 @@ $scriptFiles = @(
     (Join-Path $remoteDirectory "Test-DeploymentPlan.ps1"),
     (Join-Path $remoteDirectory "Invoke-DeploymentPreflight.ps1"),
     (Join-Path $remoteDirectory "Invoke-QuickDeploy.ps1"),
+    (Join-Path $remoteDirectory "DeploymentProfiles.ps1"),
     (Join-Path $remoteDirectory "Show-DeploymentMenu.ps1")
 )
 

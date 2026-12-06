@@ -1,12 +1,42 @@
 # Quick Deploy with Docker Compose
 
 From the main menu, open **16 → Deployment Management → 3 → Quick Deploy**
-and select a saved Ubuntu SSH profile. Use the same target directory, project
+and choose **Enter Deployment Details** to select a saved Ubuntu SSH alias and
+enter a deployment configuration. Choose **Use Saved Profile** to start from
+previously saved deployment inputs. Use the same target directory, project
 name, and service name for the initial deployment and updates. An update that
 reuses the current host port keeps the current published IPv4 address. A
 different port must be free. The selected account needs ordinary access to the local Docker socket
 and existing Docker Compose tooling. Load the intended prebuilt image into that
 daemon in advance.
+
+## Save and reuse deployment profiles
+
+After Quick Deploy reports a verified deployment, enter **y** to save a new
+profile and give it a unique name. After deploying with a saved profile,
+enter **u** to update that profile, **n** to save under a new name, or press
+**Enter** to skip saving.
+
+The profile picker shows the name, SSH alias, and Compose project. Use the
+arrow keys and Enter, or the numeric shortcuts shown in the menu. Review
+each saved input. Press Enter to keep it or type a replacement for this run.
+Type `-` at a configured version-path prompt to omit the version check.
+Quick Deploy asks for a replacement if an SSH alias or local Compose file is
+unavailable. The resolved inputs go through the same readiness checks and
+deployment confirmation as manually entered inputs.
+
+Use **16 → Deployment Management → 4 → Manage Deployment Profiles** to list,
+view, edit, or delete profiles. Edits require explicit save confirmation.
+Deletion shows the profile and its target before asking for confirmation.
+Deletion removes the local profile record only.
+
+Profiles are stored in `$HOME\.devops-cli\deployment-profiles.json`, a
+versioned JSON file local to the Windows account. The file stores the absolute
+local Compose path so the profile works from other directories after restarting
+the CLI. It stores deployment inputs such as the expected version response
+body. Use a response that contains no secrets. SSH and sudo passwords, SSH
+passphrases, registry credentials, environment file contents, and deployment
+results are excluded from the profile format.
 
 ## Prepare the Compose file
 
@@ -80,3 +110,20 @@ Deploy attempts a read-only observation and keeps the backup and any
 unconfirmed staging path in the report. T26 covers the recovery workflow.
 
 See the [T25 task and live acceptance steps](../T25-QUICK-DEPLOY.md).
+
+## Verify profiles with the Nginx demo
+
+1. Deploy Nginx v1 with service `demo` on `ubuntu-dev` and save the verified
+   inputs as `quick-deploy-demo`. Use a disposable Ubuntu deployment directory
+   and Compose project `quick-deploy-demo`. Configure `/health` and `/version`
+   with expected response `v1`.
+2. Close and reopen the CLI, then choose **Use Saved Profile** and select
+   `quick-deploy-demo`.
+3. Change only the local Compose file to `compose-v2.yaml`, the image to
+   `quick-deploy-demo:v2`, and the expected version response to `v2`. Have the
+   v2 image in the target Docker daemon before the run.
+4. Confirm the displayed **Update**. Verify that Quick Deploy reports a
+   verified backup and passing `/health` and `/version` checks.
+5. Skip saving, then use **Manage Deployment Profiles → View Profile** to
+   check that the v1 inputs are still saved. Use **Edit Profile** to save an
+   explicit change and reopen the profile to verify it persisted.

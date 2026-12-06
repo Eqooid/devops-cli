@@ -150,6 +150,7 @@ class Deployment:
         self.env.update(LC_ALL='C', COMPOSE_DISABLE_ENV_FILE='1')
         self.published = False
         self.ordinary_access = 'UNVERIFIED'
+        self.sudo_access = 'UNVERIFIED'
 
     def docker(self, *args, code='DockerStateUnavailable', data=None, seconds=6):
         command = ['docker', '--host', 'unix:///var/run/docker.sock']
@@ -267,9 +268,13 @@ class Deployment:
 
     def local_image(self, image):
         fields = self.docker('image', 'inspect', '--format', '{{json .}}', '--', image, code='ImageLookupFailed')
-        obj = json.loads(fields)
+        try:
+            obj = json.loads(fields)
+        except ValueError:
+            raise Rejected('ImageLookupFailed')
+        require(isinstance(obj, dict) and isinstance(obj.get('Config'), dict) and
+                isinstance(obj.get('Id'), str) and re.fullmatch(IMAGE_ID, obj['Id']), 'ImageLookupFailed')
         require(not obj['Config'].get('Volumes'), 'ImageDeclaresVolumes')
-        require(re.fullmatch(IMAGE_ID, obj['Id']), 'ImageLookupFailed')
         return obj['Id']
 
     def preflight(self):
@@ -283,6 +288,8 @@ class Deployment:
                 if str(failure) in SUDO_ERRORS:
                     raise
                 return '', str(failure)
+            except UnicodeError:
+                return '', 'InvalidDockerOutput'
 
         checks = docker_diagnostics.deployment_checks(self.sudo_socket, self.request['Image'], run=run)
         require(self.identity()['Daemon'] == self.request['ExpectedDaemon'], 'TargetIdentityChanged')
@@ -293,8 +300,15 @@ class Deployment:
                           'label=com.docker.compose.project=' + self.project).split()
         if not ids:
             return None
-        require(len(ids) == 1 and re.fullmatch(rb"[0-9a-f]{64}", ids[0]), 'ProjectConflict')
-        return json.loads(self.docker('container', 'inspect', '--format', '{{json .}}', ids[0].decode('ascii')))
+        require(all(re.fullmatch(rb"[0-9a-f]{64}", cid) for cid in ids), 'InvalidDockerOutput')
+        require(len(ids) == 1, 'ProjectConflict')
+        cid = ids[0].decode('ascii')
+        try:
+            container = json.loads(self.docker('container', 'inspect', '--format', '{{json .}}', cid))
+        except ValueError:
+            raise Rejected('InvalidDockerOutput')
+        require(isinstance(container, dict) and container.get('Id') == cid, 'InvalidDockerOutput')
+        return container
 
     def running(self, container, model, image_id=None):
         require(container is not None, 'ServiceNotRunning')
@@ -303,7 +317,10 @@ class Deployment:
                     'project.working_dir': str(self.directory)}
         require(all(labels.get('com.docker.compose.' + key) == value for key, value in expected.items()), 'ProjectConflict')
         require(labels.get('com.docker.compose.project.config_files') in (str(self.active), '-'), 'ProjectConflict')
-        require(container['State']['Status'] == 'running', 'ServiceNotRunning')
+        state = container.get('State')
+        status = state.get('Status') if isinstance(state, dict) else None
+        require(status in ('created', 'restarting', 'running', 'removing', 'paused', 'exited', 'dead'), 'InvalidDockerOutput')
+        require(status == 'running', 'ServiceNotRunning')
         require(labels.get('com.docker.compose.config-hash') == model['ServiceHash'], 'RunningConfigHashMismatch')
         actual = container['Image']
         require(re.fullmatch(IMAGE_ID, actual) and (image_id is None or actual == image_id) and
@@ -334,7 +351,9 @@ class Deployment:
         if not entries and container is None:
             require(self.network not in networks and not project_networks, 'ProjectConflict')
             return dict(Type='First')
-        require(self.active in entries and container is not None and networks.count(self.network) == 1 and
+        require(self.active in entries, 'ProjectConflict')
+        require(container is not None, 'ServiceNotRunning')
+        require(networks.count(self.network) == 1 and
                 project_networks == [self.network], 'ProjectConflict')
         network_labels = json.loads(self.docker('network', 'inspect', '--format', '{{json .Labels}}', self.network))
         require(network_labels and network_labels.get('com.docker.compose.project') == self.project and
@@ -362,6 +381,8 @@ class Deployment:
                 if check['Status'] != 'OK':
                     raise Rejected(check['Reason'], socket_id=check['Observations'].get('SudoSocket'))
         identity = self.identity()
+        if self.sudo_socket:
+            self.sudo_access = 'VERIFIED'
         model = self.config(data, self.request['Image'])
         previous = self.snapshot()
         if previous['Type'] == 'Update' and previous['Model']['Port'] == model['Port']:
@@ -636,10 +657,13 @@ def execute(request, source, prompt_for_sudo=False):
             result = deploy.inspect(read_source(request, source))
         else:
             result = getattr(deploy, action)()
-        return dict(Status='OK', Published=deploy.published, OrdinaryAccess=deploy.ordinary_access, **result)
+        return dict(Status='OK', Published=deploy.published, OrdinaryAccess=deploy.ordinary_access,
+                    SudoAccess=deploy.sudo_access, **result)
     except Rejected as failure:
-        return dict(Status=str(failure), Published=deploy.published, Changed=failure.changed,
-                    SudoSocket=failure.socket_id, OrdinaryAccess=deploy.ordinary_access, Uid=deploy.uid)
+        code = str(failure)
+        return dict(Status=code, Published=deploy.published, Changed=failure.changed,
+                    SudoSocket=failure.socket_id, OrdinaryAccess=deploy.ordinary_access, Uid=deploy.uid,
+                    SudoAccess='UNVERIFIED' if code in SUDO_ERRORS else deploy.sudo_access)
     except KeyboardInterrupt:
         return dict(Status='OperatorCancelled', Published=deploy.published)
     except json.JSONDecodeError:

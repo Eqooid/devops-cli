@@ -7,6 +7,8 @@ Open **16 → Deployment Management** in the main menu.
 2. **Validate Deployment Configuration** collects and validates the same plan
    locally. A valid configuration still needs a server readiness check.
 3. **[Quick Deploy](quick-deploy.md)** deploys and verifies a single HTTP service.
+4. **Manage Deployment Profiles** lists, views, edits, and deletes local
+   [Quick Deploy profiles](quick-deploy.md#save-and-reuse-deployment-profiles).
 
 **0 / Esc** returns to the previous menu. Backing out of SSH profile selection
    or having no saved profiles ends the check before any SSH command.

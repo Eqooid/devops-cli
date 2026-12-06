@@ -91,6 +91,27 @@ Describe 'Deployment preflight' {
         Assert-MockCalled Get-RemoteDocker -Scope It -Times 1 -Exactly
     }
 
+    It 'distinguishes a missing sudo cache image from an unavailable check' {
+        $script:plan.Mode = 'Docker'
+        $script:plan.Remove('ArtifactPath')
+        $script:plan.Remove('Runtime')
+        $script:plan.ImageReference = 'fixture/demo:v2'
+        $script:plan.RequireCompose = $true
+        $socketId = 'a' * 64
+        $missing = Invoke-DeploymentPreflight selected $script:plan -DockerSudoSocket $socketId -QuickDeployDockerCheck {
+            [pscustomobject]@{ Checks = @([pscustomobject]@{ Check = 'ImageCache'; Status = 'FAILED'; Reason = 'ImageUnavailable' }) }
+        }
+        $finding = $missing.Checks | Where-Object Check -eq Source.ImageCache
+        $finding.Status | Should Be FAIL
+        $finding.Reason | Should Match 'fixture/demo:v2'
+        $unavailable = Invoke-DeploymentPreflight selected $script:plan -DockerSudoSocket $socketId -QuickDeployDockerCheck {
+            [pscustomobject]@{ FailureMessage = 'Ubuntu sudo requires fresh authentication.' }
+        }
+        $finding = $unavailable.Checks | Where-Object Check -eq Source.ImageCache
+        $finding.Status | Should Be UNVERIFIED
+        $finding.Reason | Should Match 'requires fresh authentication'
+    }
+
     It 'validates a ready artifact plan, uses one SSH alias, and safely quotes the literal path' {
         $result = Invoke-DeploymentPreflight selected $script:plan
         $result.Status | Should Be 'READY'

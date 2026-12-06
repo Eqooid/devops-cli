@@ -107,7 +107,9 @@ function Invoke-QuickDeployWorker {
             $failure.Status = 'SudoSessionLost'
             if (-not $SudoSession) { return $failure }
             if ($SudoSession.Terminal.HasExited) {
-                if ($SudoSession.Terminal.ExitCode -eq 70) { $failure.Status = 'SudoTerminalUnavailable' }
+                $failure.ExitCode = $SudoSession.Terminal.ExitCode
+                if ($failure.ExitCode -eq 70) { $failure.Status = 'SudoTerminalUnavailable' }
+                if ($failure.ExitCode -eq 255) { $failure.Status = 'SshFailed' }
                 return $failure
             }
             $commandRequest.Session = $SudoSession.Id
@@ -126,11 +128,16 @@ function Invoke-QuickDeployWorker {
                 $reader = [IO.StreamReader]::new($outputStream)
                 $response.Text = $reader.ReadToEnd()
             }
-            if ($native.StreamFailed -or $null -eq $native.ExitCode) { return $failure }
             $output = $response.Text
         } else {
             $native = Invoke-SSHCommand @options
             $output = $native.Output
+        }
+        $failure.ExitCode = $native.ExitCode
+        if ($null -eq $native.ExitCode) { return $failure }
+        if ($native.ExitCode -eq 255) {
+            $failure.Status = 'SshFailed'
+            return $failure
         }
         if ($native.ExitCode -ne 0) {
             if ($commandRequest.Session) {
@@ -140,15 +147,16 @@ function Invoke-QuickDeployWorker {
                 return $failure
             }
             $status = switch ($native.ExitCode) {
-                255 { 'SshFailed' }; 127 { 'RemoteToolsMissing' }
+                127 { 'RemoteToolsMissing' }
                 default { 'TransportUnverified' }
             }
             return [pscustomobject]@{ Status = $status; Published = $null; ExitCode = $native.ExitCode }
         }
-        if (-not $commandRequest.Session) { $failure.Status = 'InvalidRemoteOutput' }
-        $failure.ExitCode = $native.ExitCode
+        if ($native.StreamFailed) { return $failure }
+        $failure.Status = 'InvalidRemoteOutput'
         $frame = ConvertFrom-Json -InputObject $output -ErrorAction Stop
         if ($commandRequest.Session -and $frame.Status -ceq 'SudoSessionLost') {
+            $failure.Status = 'SudoSessionLost'
             if ($SudoSession.Terminal.HasExited -and $SudoSession.Terminal.ExitCode -eq 70) {
                 $failure.Status = 'SudoTerminalUnavailable'
             }
@@ -160,6 +168,59 @@ function Invoke-QuickDeployWorker {
         }
     } catch { Write-Verbose 'Quick Deploy did not receive a valid worker result.' }
     $failure
+}
+
+function New-QuickDeployReadinessPlan {
+    param([System.Collections.IDictionary]$Plan)
+
+    @{
+        Mode = 'Docker'; Deployment = 'First'; AllowCreateTarget = $true; TargetDirectory = $Plan.TargetDirectory
+        ImageReference = $Plan.Image; RequireCompose = $true; RequiredPorts = @(); RequiredEndpoints = @(); EnvironmentFiles = @()
+    }
+}
+
+function Get-QuickDeployInputError {
+    param([string]$HostAlias, [System.Collections.IDictionary]$Plan, $Report)
+
+    if (@($Plan.Keys | Where-Object { $_ -notin 'ComposeFile','TargetDirectory','Project','Service','Image','HealthPath','VersionPath','ExpectedVersion' }).Count -or
+        $HostAlias -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z' -or
+        $Plan.Project -isnot [string] -or $Plan.Service -isnot [string] -or
+        $Plan.Project -cnotmatch '\A[a-z0-9][a-z0-9_-]{0,62}\z' -or
+        $Plan.Service -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}\z' -or
+        -not (Test-DeploymentRemotePath $Plan.TargetDirectory) -or $Plan.TargetDirectory.Contains(',') -or
+        [Text.Encoding]::UTF8.GetByteCount($Plan.TargetDirectory) -gt 4000) {
+        return 'Supply a valid saved alias, project, service, and canonical Ubuntu directory without commas and within 4000 UTF-8 bytes.'
+    }
+    if ($Report) {
+        $Report.HostAlias = $HostAlias
+        $Report.Project = $Plan.Project
+        $Report.Service = $Plan.Service
+        $Report.Destination = "$($Plan.TargetDirectory)/compose.yaml"
+    }
+    $validation = Test-DeploymentPlan (New-QuickDeployReadinessPlan $Plan)
+    if (-not $validation.Valid -or ($Plan.Image -cnotmatch '@sha256:[0-9a-f]{64}\z' -and
+        ($Plan.Image -cnotmatch ':[A-Za-z0-9_][A-Za-z0-9_.-]*\z' -or $Plan.Image -match ':latest\z'))) {
+        return 'Supply a Docker repository reference with an explicit non-latest tag or SHA-256 digest.'
+    }
+    if ($Report) { $Report.RequestedVersion = $Plan.Image }
+    $endpoint = '\A/(?!/)[A-Za-z0-9._~/\-]{0,255}\z'
+    $healthPath = $Plan.HealthPath
+    $versionPath = $Plan.VersionPath
+    if ($healthPath -isnot [string] -or $healthPath -cnotmatch $endpoint -or
+        ($versionPath -and ($versionPath -isnot [string] -or $versionPath -cnotmatch $endpoint -or
+        $Plan.ExpectedVersion -isnot [string] -or -not $Plan.ExpectedVersion -or $Plan.ExpectedVersion.Length -gt 4096)) -or
+        (-not $Plan.VersionPath -and $Plan.ExpectedVersion)) {
+        return 'Supply a relative HTTP health path and optionally a version path with its expected UTF-8 response. Use paths without queries or credentials.'
+    }
+}
+
+function Resolve-QuickDeployComposePath {
+    param($ComposeFile)
+
+    if ($ComposeFile -isnot [string] -or $ComposeFile -match '[\p{Cc}\p{Cf}]') {
+        throw 'Enter a valid local Compose file path.'
+    }
+    Get-TransferLocalPath $ComposeFile
 }
 
 function Invoke-QuickDeploy {
@@ -194,44 +255,13 @@ function Invoke-QuickDeploy {
         LastVerified = 'None'; Health = $null; Version = $null; ObservedImageId = $null
         Observation = $null; StagingPath = $null; Uncertainty = $null
     }
-    if (@($Plan.Keys | Where-Object { $_ -notin 'ComposeFile','TargetDirectory','Project','Service','Image','HealthPath','VersionPath','ExpectedVersion' }).Count -or
-        $HostAlias -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z' -or
-        $Plan.Project -isnot [string] -or $Plan.Service -isnot [string] -or
-        $Plan.Project -cnotmatch '\A[a-z0-9][a-z0-9_-]{0,62}\z' -or
-        $Plan.Service -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}\z' -or
-        -not (Test-DeploymentRemotePath $Plan.TargetDirectory) -or $Plan.TargetDirectory.Contains(',') -or
-        [Text.Encoding]::UTF8.GetByteCount($Plan.TargetDirectory) -gt 4000) {
-        $report.Reason = 'Supply a valid saved alias, project, service, and canonical Ubuntu directory without commas and within 4000 UTF-8 bytes.'
-        return $report
-    }
-    $report.HostAlias = $HostAlias
-    $report.Project = $Plan.Project
-    $report.Service = $Plan.Service
-    $report.Destination = "$($Plan.TargetDirectory)/compose.yaml"
-    $readinessPlan = @{
-        Mode = 'Docker'; Deployment = 'First'; AllowCreateTarget = $true; TargetDirectory = $Plan.TargetDirectory
-        ImageReference = $Plan.Image; RequireCompose = $true; RequiredPorts = @(); RequiredEndpoints = @(); EnvironmentFiles = @()
-    }
-    $validation = Test-DeploymentPlan $readinessPlan
-    if (-not $validation.Valid -or ($Plan.Image -cnotmatch '@sha256:[0-9a-f]{64}\z' -and
-        ($Plan.Image -cnotmatch ':[A-Za-z0-9_][A-Za-z0-9_.-]*\z' -or $Plan.Image -match ':latest\z'))) {
-        $report.Reason = 'Supply a Docker repository reference with an explicit non-latest tag or SHA-256 digest.'
-        return $report
-    }
-    $report.RequestedVersion = $Plan.Image
-    $endpoint = '\A/(?!/)[A-Za-z0-9._~/\-]{0,255}\z'
+    $report.Reason = Get-QuickDeployInputError $HostAlias $Plan $report
+    if ($report.Reason) { return $report }
+    $readinessPlan = New-QuickDeployReadinessPlan $Plan
     $healthPath = $Plan.HealthPath
     $versionPath = $Plan.VersionPath
-    if ($healthPath -isnot [string] -or $healthPath -cnotmatch $endpoint -or
-        ($versionPath -and ($versionPath -isnot [string] -or $versionPath -cnotmatch $endpoint -or
-        $Plan.ExpectedVersion -isnot [string] -or -not $Plan.ExpectedVersion -or $Plan.ExpectedVersion.Length -gt 4096)) -or
-        (-not $Plan.VersionPath -and $Plan.ExpectedVersion)) {
-        $report.Reason = 'Supply a relative HTTP health path and optionally a version path with its expected UTF-8 response. Use paths without queries or credentials.'
-        return $report
-    }
     try {
-        if ($Plan.ComposeFile -isnot [string] -or $Plan.ComposeFile -match '[\p{Cc}\p{Cf}]') { throw 'Invalid path' }
-        $path = Get-TransferLocalPath $Plan.ComposeFile
+        $path = Resolve-QuickDeployComposePath $Plan.ComposeFile
         if ((Get-TransferLocalFileKind $path) -ne 'Regular') { throw 'Invalid file' }
         $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
         try {
@@ -287,12 +317,13 @@ function Invoke-QuickDeploy {
             catch {
                 $report.SudoDockerAccess = 'UNVERIFIED'
                 $report.InspectionCode = 'SudoTerminalUnavailable'
+                $report.InspectionExitCode = $null
                 $report.Reason = "Quick Deploy could not start sudo in this terminal. $($_.Exception.Message)"
                 return $report
             }
             $ssh.InteractiveAuthentication = $false
             $approved = Invoke-QuickDeployWorker @ssh -Request $request -Source $source -SudoSession $sudoSession
-            $report.SudoDockerAccess = if ($approved.Status -ceq 'OK') { 'VERIFIED' } else { 'UNVERIFIED' }
+            $report.SudoDockerAccess = if ($approved.Status -ceq 'OK' -or $approved.SudoAccess -ceq 'VERIFIED') { 'VERIFIED' } else { 'UNVERIFIED' }
             $report.InspectionCode = $approved.Status
             $report.InspectionExitCode = $approved.ExitCode
         }
@@ -336,7 +367,7 @@ function Invoke-QuickDeploy {
                     $dockerCheck.ImageFailure = $cache.Reason
                     $cache | Add-Member -NotePropertyName Message -NotePropertyValue (Get-QuickDeployReason $cache.Reason)
                 }
-                [pscustomobject]@{ Checks = $result.Checks }
+                [pscustomobject]@{ Checks = $result.Checks; FailureMessage = if ($result.Status -cne 'OK') { Get-QuickDeployReason $result.Status } }
             }
         }
         $preflight = Invoke-DeploymentPreflight @ssh @dockerOptions -Plan $readinessPlan
@@ -352,6 +383,9 @@ function Invoke-QuickDeploy {
             $report.Stage = 'Image'
             $imageFailure = if ($approved.ImageStatus -cne 'OK') { $approved.ImageStatus } else { $dockerCheck.ImageFailure }
             $report.Reason = Get-QuickDeployReason $imageFailure
+            if ($imageFailure -ceq 'ImageUnavailable') {
+                $report.Reason += " Required prebuilt image: $($Plan.Image)."
+            }
             return $report
         }
         if ($preflight.Status -notin @('READY','READY WITH WARNINGS') -or $preflight.Blockers.Count) {
@@ -384,23 +418,37 @@ function Invoke-QuickDeploy {
         $readTerminalConfirmation = $null
         if ($sudoSession) {
             $readTerminalConfirmation = {
-                $approval = $request.Clone()
-                $approval.Action = 'confirm'
-                $terminalConfirmation.Result = Invoke-QuickDeployWorker @ssh -Request $approval -SudoSession $sudoSession
-                $terminalConfirmation.Result.Approved -eq $true
+                if (-not $terminalConfirmation.ContainsKey('Result')) {
+                    $approval = $request.Clone()
+                    $approval.Action = 'confirm'
+                    $terminalConfirmation.Result = Invoke-QuickDeployWorker @ssh -Request $approval -SudoSession $sudoSession
+                }
+                $terminalConfirmation.Result.Status -ceq 'OK' -and
+                    $terminalConfirmation.Result.Approved -is [bool] -and $terminalConfirmation.Result.Approved
             }
         }
         $confirmation = & $ConfirmDeployment $preview $readTerminalConfirmation
-        if ($terminalConfirmation.Result -and $terminalConfirmation.Result.Status -cne 'OK') {
-            if ($terminalConfirmation.Result.Status -ceq 'OperatorCancelled') { $report.Status = 'CANCELLED' }
-            $report.Reason = Get-QuickDeployReason $terminalConfirmation.Result.Status
-            return $report
+        if ($terminalConfirmation.ContainsKey('Result')) {
+            $response = $terminalConfirmation.Result
+            if ($response.Status -cne 'OK' -or $response.Approved -isnot [bool]) {
+                $code = if ($response.Status -and $response.Status -cne 'OK') { $response.Status } else { 'InvalidRemoteOutput' }
+                if ($code -ceq 'OperatorCancelled') { $report.Status = 'CANCELLED' }
+                $report.Reason = Get-QuickDeployReason $code
+                if ($code -cnotin 'ConfirmationTimedOut','OperatorCancelled','SudoTerminalUnavailable','RequestTooLarge') {
+                    $report.Status = 'UNVERIFIED'
+                    $report.DeploymentOutcome = 'UNVERIFIED'
+                    $report.Uncertainty = 'The terminal approval was not acknowledged. Check the target state before retrying.'
+                }
+                return $report
+            }
+            if (-not $response.Approved) { $confirmation = $false }
         }
         if ($confirmation -isnot [bool] -or -not $confirmation) {
             $report.Status = 'CANCELLED'
             $report.Reason = 'Deployment confirmation was declined or cancelled.'
             return $report
         }
+        Write-DevOpsMessage 'Deployment approval accepted. Rechecking the reviewed plan.' -Level INFO
 
         $report.Stage = 'Recheck'
         $current = Invoke-QuickDeployWorker @ssh -Request $request -Source $source -SudoSession $sudoSession
@@ -429,13 +477,17 @@ function Invoke-QuickDeploy {
                 return $report
             }
             $report.BackupId = $backupId
+            Write-DevOpsMessage "Creating and verifying backup $backupId." -Level INFO
             $backup = Invoke-RemoteBackup @ssh -Operation Create -SourcePath $readinessPlan.BackupFiles -BackupId $backupId -ApplicationVersion $report.PreviousVersion
             $report.BackupStatus = $backup.Status
             $report.BackupLocation = $backup.Location
             if (-not $backup.Success -or -not $backup.IntegrityVerified) {
-                $report.Status = if ($backup.Status -eq 'Unverified') { 'UNVERIFIED' } else { 'FAILED' }
+                $report.Status = if ($backup.Status -in 'Unverified','SshFailure') { 'UNVERIFIED' } else { 'FAILED' }
                 $report.Reason = 'T23b did not confirm creation and integrity of the required backup.'
-                if ($report.Status -eq 'UNVERIFIED') { $report.Uncertainty = 'Check the backup ID on the target to determine whether creation finished.' }
+                if ($report.Status -eq 'UNVERIFIED') {
+                    $report.DeploymentOutcome = 'UNVERIFIED'
+                    $report.Uncertainty = 'Check the backup ID on the target to determine whether creation finished before retrying.'
+                }
                 return $report
             }
             $verified = Invoke-RemoteBackup @ssh -Operation Verify -BackupId $backupId
@@ -457,7 +509,11 @@ function Invoke-QuickDeploy {
         if ($prepared.Status -cne 'OK') {
             $report.Status = if ($null -eq $prepared.Published -or $prepared.Status -in 'TransportUnverified','StateUnverified','SshFailed','SudoSessionLost','InvalidRemoteOutput','OperatorCancelled') { 'UNVERIFIED' } else { 'FAILED' }
             $report.Reason = Get-QuickDeployReason $prepared.Status
-            if ($report.Status -eq 'UNVERIFIED') { $report.StagingPath = $staging; $report.Uncertainty = 'Staging directory creation is unconfirmed.' }
+            if ($report.Status -eq 'UNVERIFIED') {
+                $report.DeploymentOutcome = 'UNVERIFIED'
+                $report.StagingPath = $staging
+                $report.Uncertainty = 'Staging directory creation is unconfirmed. Check the target before retrying.'
+            }
             return $report
         }
         $report.StagingPath = $staging
@@ -475,7 +531,10 @@ function Invoke-QuickDeploy {
                 $cleanup = -not ($transfer.PublicationUnconfirmed -or $transfer.CleanupStatus -in 'Failed','Unconfirmed')
                 $report.Status = if ($cleanup) { 'FAILED' } else { 'UNVERIFIED' }
                 $report.Reason = "T22 staging upload failed ($($transfer.Status), $($transfer.Code))."
-                if (-not $cleanup) { $report.Uncertainty = 'T22 staging publication or cleanup is unconfirmed.' }
+                if (-not $cleanup) {
+                    $report.DeploymentOutcome = 'UNVERIFIED'
+                    $report.Uncertainty = 'T22 staging publication or cleanup is unconfirmed. Check the target before retrying.'
+                }
                 return $report
             }
             $report.LastVerified = 'T22 published the private staged copy'
@@ -561,13 +620,13 @@ function Get-QuickDeployReason {
         UnsupportedPortBinding { 'The effective configuration must publish one fixed IPv4 TCP port.' }
         ImageReferenceMismatch { 'The effective Compose image differs from the intended image reference.' }
         ImageUnavailable { 'The intended image is missing from the target Docker daemon cache.' }
-        ImageLookupFailed { 'Docker could not complete the image-cache lookup for the intended image.' }
+        ImageLookupFailed { 'Docker could not verify the image-cache lookup. Check Docker access and retry on the same local daemon.' }
         ImageDeclaresVolumes { 'The intended image declares a volume and would create persistent state.' }
         ProjectConflict { 'Existing project resources or deployment files could not be attributed to the intended project and service.' }
         ConfigHashUnverified { 'Installed Compose did not return a verifiable service configuration hash.' }
         PreviousComposeUnverified { 'The existing Compose file is unreadable, invalid, or outside the supported Quick Deploy format.' }
         RunningConfigHashMismatch { 'The effective Compose file and the running service configuration hash do not match.' }
-        ServiceNotRunning { 'The expected project service is not confirmed running.' }
+        ServiceNotRunning { 'The expected project service is stopped or absent. Verify its state and bring the existing service back up before retrying the update.' }
         RunningImageMismatch { 'The running service image identity or reference does not match the expected deployment.' }
         RunningConfigurationMismatch { 'The running service binding, network or mounts do not match the supported model.' }
         UnsafeDeploymentDirectory { 'Use a deploy-user-owned directory with safe ancestors and no symbolic links.' }
@@ -593,6 +652,7 @@ function Get-QuickDeployReason {
         DockerMissing { 'The Docker CLI is missing from the SSH account PATH.' }
         ComposeMissing { 'Docker Compose is unavailable in the selected Docker mode.' }
         InvalidDockerOutput { 'Docker returned unusable diagnostic output.' }
+        DockerStateUnavailable { 'Docker could not inspect the project state. Verify access to the local daemon in the selected Docker mode and retry.' }
         TimedOut { 'A Docker check timed out in the selected execution mode.' }
         RemoteToolsMissing { 'The selected host did not provide the required Ubuntu worker tools.' }
         SudoSessionLost { 'The Quick Deploy SSH terminal exited or its sudo session could no longer be reached.' }

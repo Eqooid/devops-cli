@@ -22,6 +22,8 @@ Describe 'Quick Deploy orchestration' {
         $script:preflightFailure = $null
         $script:cacheFailure = $null
         $script:terminal = [pscustomobject]@{ HasExited = $false }
+        $script:terminalResult = $null
+        $script:terminalApproved = $null
         $script:imageStatus = 'OK'
         $script:ready = 'READY WITH WARNINGS'
         $script:backupFailure = ''
@@ -57,8 +59,12 @@ Describe 'Quick Deploy orchestration' {
                     }
                     return @{ Status = 'OK' }
                 }
-                confirm { @{ Status = 'OK'; Approved = $script:terminalApproved } }
+                confirm {
+                    if ($script:terminalResult) { return $script:terminalResult }
+                    @{ Status = 'OK'; Approved = $script:terminalApproved }
+                }
                 inspect {
+                    $script:lastCompose = [Text.Encoding]::UTF8.GetString($Source)
                     if (-not $Request.SudoSocket -and $script:ordinaryFailure) { return $script:ordinaryFailure }
                     if ($Request.SudoSocket -and $script:privilegedFailure) { return $script:privilegedFailure }
                     if ($script:recheckFailure -and $script:steps.Contains('confirm')) { return @{ Status = $script:recheckFailure } }
@@ -77,6 +83,7 @@ Describe 'Quick Deploy orchestration' {
                 apply { [pscustomobject]@{ Status = $script:applyStatus; Published = $script:applyStatus -eq 'OK' } }
                 observe { [pscustomobject]@{ Status = 'OK'; ActiveFile = 'Approved'; Container = 'Running' } }
                 verify {
+                    $script:lastVerification = $Request.Clone()
                     [pscustomobject]@{
                         Status = $script:verifyStatus; Runtime = @{ ImageId = 'sha256:approved' }
                         Health = @{ Status = $script:health; Attempts = 1; HttpStatus = 200 }
@@ -181,6 +188,18 @@ Describe 'Quick Deploy orchestration' {
         $script:terminal.HasExited | Should Be $true
     }
 
+    It 'reports verified sudo separately from the stopped-service update gate' {
+        $script:ordinaryFailure = @{ Status = 'PermissionDenied'; SudoSocket = $script:socketId; Uid = 1000 }
+        $script:privilegedFailure = @{ Status = 'ServiceNotRunning'; SudoAccess = 'VERIFIED'; ExitCode = 0 }
+        $result = Invoke-QuickDeploy selected $script:quickPlan $script:approve -InteractiveAuthentication -ApproveDockerSudo { $true }
+        $result.Status | Should Be BLOCKED
+        $result.Stage | Should Be Inspect
+        $result.InspectionCode | Should Be ServiceNotRunning
+        $result.InspectionExitCode | Should Be 0
+        $result.SudoDockerAccess | Should Be VERIFIED
+        ($script:steps -join ',') | Should Be 'inspect,inspect'
+    }
+
     It 'stops before backup and staging if the session is lost during confirmation' {
         $script:type = 'Update'
         $script:ordinaryFailure = @{ Status = 'PermissionDenied'; SudoSocket = $script:socketId; Uid = 1000 }
@@ -200,7 +219,11 @@ Describe 'Quick Deploy orchestration' {
             $script:cacheFailure = $reason
             $result = Invoke-QuickDeploy selected $script:quickPlan $script:approve -InteractiveAuthentication -ApproveDockerSudo { $true }
             $result.Stage | Should Be Image
-            $result.Reason | Should Be (Get-QuickDeployReason $reason)
+            if ($reason -eq 'ImageUnavailable') {
+                $result.Reason | Should Match ([regex]::Escape($script:quickPlan.Image))
+            } else {
+                $result.Reason | Should Be (Get-QuickDeployReason $reason)
+            }
             ($script:steps -join ',') | Should Be 'inspect,inspect,preflight,sudo checks'
         }
     }
@@ -209,9 +232,11 @@ Describe 'Quick Deploy orchestration' {
         $script:type = 'Update'
         $script:terminalApproved = $true
         $script:ordinaryFailure = @{ Status = 'PermissionDenied'; SudoSocket = $script:socketId; Uid = 1000 }
+        Mock Write-DevOpsMessage {}
         $result = Invoke-QuickDeploy selected $script:quickPlan -InteractiveAuthentication -ApproveDockerSudo { $true } -ConfirmDeployment {
             param($preview, $readTerminalConfirmation)
             if ($preview.PreviousVersion -cne 'fixture/demo:v1') { throw 'The preview did not identify v1.' }
+            $null = & $readTerminalConfirmation
             & $readTerminalConfirmation
         }
         if (-not $result.Success) { throw "Stopped at $($result.Stage). $($result.Reason)" }
@@ -219,6 +244,58 @@ Describe 'Quick Deploy orchestration' {
         $result.BackupVerified | Should Be $true
         ($script:steps -join ',') | Should Be 'inspect,inspect,preflight,sudo checks,confirm,inspect,Create,Verify,prepare,upload,apply,verify,cleanup'
         $script:workerSessions.Contains('confirm:one-session') | Should Be $true
+        Assert-MockCalled Write-DevOpsMessage -Scope It -Times 1 -Exactly -ParameterFilter { $Message -like 'Deployment approval accepted*' }
+        Assert-MockCalled Write-DevOpsMessage -Scope It -Times 1 -Exactly -ParameterFilter { $Message -like 'Creating and verifying backup*' }
+    }
+
+    It 'stops on No, cancellation, or timeout and reports a lost approval reply as uncertain' {
+        $script:type = 'Update'
+        $script:ordinaryFailure = @{ Status = 'PermissionDenied'; SudoSocket = $script:socketId; Uid = 1000 }
+        foreach ($case in @(
+            @{ Frame = @{ Status = 'OK'; Approved = $false }; Status = 'CANCELLED'; Outcome = 'NOT STARTED' },
+            @{ Frame = @{ Status = 'OperatorCancelled' }; Status = 'CANCELLED'; Outcome = 'NOT STARTED' },
+            @{ Frame = @{ Status = 'ConfirmationTimedOut' }; Status = 'BLOCKED'; Outcome = 'NOT STARTED' },
+            @{ Frame = @{ Status = 'SshFailed' }; Status = 'UNVERIFIED'; Outcome = 'UNVERIFIED' },
+            @{ Frame = @{ Status = 'OK'; Approved = 'true' }; Status = 'UNVERIFIED'; Outcome = 'UNVERIFIED' }
+        )) {
+            $script:steps.Clear()
+            $script:terminalResult = $case.Frame
+            $result = Invoke-QuickDeploy selected $script:quickPlan -InteractiveAuthentication -ApproveDockerSudo { $true } -ConfirmDeployment {
+                param($preview, $readTerminalConfirmation)
+                & $readTerminalConfirmation
+            }
+            $result.Stage | Should Be Confirmation
+            $result.Status | Should Be $case.Status
+            $result.DeploymentOutcome | Should Be $case.Outcome
+            $result.BackupStatus | Should Be 'NOT RUN'
+            $result.ComposeOutcome | Should Be 'NOT RUN'
+            if ($case.Outcome -eq 'UNVERIFIED') { $result.Uncertainty | Should Match 'Check the target state before retrying' }
+            ($script:steps -join ',') | Should Be 'inspect,inspect,preflight,sudo checks,confirm'
+        }
+    }
+
+    It 'reports a failed or unacknowledged backup after terminal approval and skips Compose' {
+        $script:type = 'Update'
+        $script:terminalApproved = $true
+        $script:ordinaryFailure = @{ Status = 'PermissionDenied'; SudoSocket = $script:socketId; Uid = 1000 }
+        Mock Invoke-RemoteBackup { @{ Status = $script:failedBackupStatus } }
+        foreach ($backupStatus in 'IntegrityFailure','Unverified') {
+            $script:steps.Clear()
+            $script:terminal.HasExited = $false
+            $script:failedBackupStatus = $backupStatus
+            $result = Invoke-QuickDeploy selected $script:quickPlan -InteractiveAuthentication -ApproveDockerSudo { $true } -ConfirmDeployment {
+                param($preview, $readTerminalConfirmation)
+                & $readTerminalConfirmation
+            }
+            $result.Stage | Should Be Backup
+            $result.BackupStatus | Should Be $backupStatus
+            $result.Reason | Should Match 'required backup'
+            $result.DeploymentOutcome | Should Be $(if ($backupStatus -eq 'Unverified') { 'UNVERIFIED' } else { 'NOT STARTED' })
+            $result.ComposeOutcome | Should Be 'NOT RUN'
+            ($script:steps -join ',') | Should Be 'inspect,inspect,preflight,sudo checks,confirm,inspect'
+        }
+        Assert-MockCalled Invoke-RemoteBackup -Scope It -Times 2 -Exactly -ParameterFilter { $Operation -eq 'Create' }
+        Assert-MockCalled Invoke-RemoteBackup -Scope It -Times 0 -Exactly -ParameterFilter { $Operation -eq 'Verify' }
     }
 
     It 'does not prompt for unverified denial, unrelated failures or a batch call' {
@@ -342,7 +419,7 @@ Describe 'Quick Deploy orchestration' {
         $script:ordinaryFailure = @{ Status = 'PermissionDenied'; SudoSocket = $script:socketId; Uid = 1000 }
         $script:terminalApproved = $false
         $script:menuQueue = New-Object 'Collections.Generic.Queue[int]'
-        @(16,3,1,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+        @(16,3,2,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
         Mock Show-Menu { $script:menuQueue.Dequeue() }
         Mock Get-SSHConfig { [pscustomobject]@{ Alias = 'selected' } }
         Mock Show-DeploymentPreflight {}
@@ -371,9 +448,166 @@ Describe 'Quick Deploy orchestration' {
         Assert-MockCalled Get-SSHConfig -Scope It -Times 1 -Exactly
         Assert-MockCalled Show-DeploymentPreflight -Scope It -Times 1 -Exactly
     }
+
+    Context 'Deployment profiles through the main menu' {
+        BeforeEach {
+            $script:profilePath = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).json"
+            $script:v2Path = Join-Path $TestDrive 'compose-v2.yaml'
+            [IO.File]::WriteAllText($script:v2Path, 'v2 fixture bytes')
+            $script:usingSaved = $false
+            $script:confirmRun = 'y'
+            $script:saveChoice = 'y'
+            $script:profileName = 'quick-deploy-demo'
+            $script:messages = [Collections.Generic.List[string]]::new()
+            Mock Get-DeploymentProfileStorePath { $script:profilePath }
+            Mock Show-Menu { $script:menuQueue.Dequeue() }
+            Mock Get-SSHConfig { [pscustomobject]@{ Alias = 'selected' } }
+            Mock Show-DeploymentPreflight {}
+            Mock Clear-Host {}
+            Mock Write-Host {}
+            Mock Out-Host {}
+            Mock Wait-DevOpsInput {}
+            Mock Write-DevOpsMessage { $script:messages.Add($Message) }
+            Mock Read-Host {
+                switch -Wildcard ($Prompt) {
+                    'Local Compose*' { if ($script:usingSaved) { '' } else { './candidate.yaml' } }
+                    'Enter a replacement local Compose*' { $script:v2Path }
+                    'Canonical absolute*' { if ($script:usingSaved) { '' } else { $script:quickPlan.TargetDirectory } }
+                    'Stable Compose*' { if ($script:usingSaved) { '' } else { $script:quickPlan.Project } }
+                    'Expected Compose*' { if ($script:usingSaved) { '' } else { $script:quickPlan.Service } }
+                    'Prebuilt Docker*' { if ($script:usingSaved) { 'fixture/demo:v2' } else { 'fixture/demo:v1' } }
+                    'HTTP health*' { if ($script:usingSaved) { '' } else { '/health' } }
+                    'HTTP version*' { if ($script:usingSaved) { '' } else { '/version' } }
+                    'Expected version*' { if ($script:usingSaved) { 'v2' } else { 'v1' } }
+                    'Approve the displayed Quick Deploy*' { $script:steps.Add('confirm'); $script:confirmRun }
+                    'Save deployment inputs*' { $script:saveChoice }
+                    'New deployment profile name*' { $script:profileName }
+                    default { '' }
+                }
+            }
+        }
+
+        It 'saves verified v1, reloads in fresh PowerShell, and gates a v2 update with unsaved overrides' {
+            $script:menuQueue = [Collections.Generic.Queue[int]]::new()
+            @(16,3,2,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+            Push-Location -LiteralPath $TestDrive
+            try { Start-DevOpsCLI }
+            finally { Pop-Location }
+            ($script:steps -join ',') | Should Be 'inspect,preflight,confirm,inspect,prepare,upload,apply,verify,cleanup'
+            $original = Read-DeploymentProfileStore
+            $profile = $original.Profiles[0]
+            $profile.Name | Should Be 'quick-deploy-demo'
+            $profile.Plan.ComposeFile | Should Be $script:quickPlan.ComposeFile
+            $profile.Plan.Image | Should Be 'fixture/demo:v1'
+            $profile.Plan.ExpectedVersion | Should Be 'v1'
+
+            $entry = (Join-Path $root 'devops.ps1').Replace("'", "''")
+            $storePath = $script:profilePath.Replace("'", "''")
+            $command = "`$ProgressPreference = 'SilentlyContinue'; . '$entry'; function Get-DeploymentProfileStorePath { '$storePath' }; (Read-DeploymentProfileStore).Profiles[0].Plan.Image"
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+            $reloaded = & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encoded
+            $LASTEXITCODE | Should Be 0
+            $reloaded | Should Be 'fixture/demo:v1'
+
+            [IO.File]::Delete($profile.Plan.ComposeFile)
+            $script:usingSaved = $true
+            $script:saveChoice = ''
+            $script:type = 'Update'
+            $script:steps.Clear()
+            @(16,3,1,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+            Start-DevOpsCLI
+            ($script:messages -join ' ') | Should Match 'Local Compose file.*candidate.yaml'
+            ($script:steps -join ',') | Should Be 'inspect,preflight,confirm,inspect,Create,Verify,prepare,upload,apply,verify,cleanup'
+            $script:lastCompose | Should Be 'v2 fixture bytes'
+            $script:lastVerification.Image | Should Be 'fixture/demo:v2'
+            $script:lastVerification.Directory | Should Be $profile.Plan.TargetDirectory
+            $script:lastVerification.Project | Should Be $profile.Plan.Project
+            $script:lastVerification.Service | Should Be $profile.Plan.Service
+            $script:lastVerification.HealthPath | Should Be '/health'
+            $script:lastVerification.VersionPath | Should Be '/version'
+            $script:lastVerification.VersionHash | Should Be 'fb04dcb6970e4c3d1873de51fd5a50d7bb46b3383113602665c350ec40b5f990'
+            (Read-DeploymentProfileStore).Raw | Should Be $original.Raw
+
+            $script:saveChoice = 'n'
+            $script:profileName = 'release-v2'
+            $script:steps.Clear()
+            @(16,3,1,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+            Start-DevOpsCLI
+            $profiles = (Read-DeploymentProfileStore).Profiles
+            ($profiles | Where-Object Name -eq 'release-v2').Plan.Image | Should Be 'fixture/demo:v2'
+            ($profiles | Where-Object Id -eq $profile.Id).Plan.Image | Should Be 'fixture/demo:v1'
+
+            $script:saveChoice = 'u'
+            $script:steps.Clear()
+            @(16,3,1,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+            Start-DevOpsCLI
+            $updated = (Read-DeploymentProfileStore).Profiles | Where-Object Name -eq $profile.Name
+            $updated.Id | Should Be $profile.Id
+            $updated.Plan.ComposeFile | Should Be $script:v2Path
+            $updated.Plan.ExpectedVersion | Should Be 'v2'
+        }
+
+        It 'offers no save for cancelled or failed deployments and reports a separate save failure after success' {
+            Push-Location -LiteralPath $TestDrive
+            try {
+                foreach ($outcome in 'cancel', 'fail', 'save failure') {
+                    $script:steps.Clear()
+                    $script:menuQueue = [Collections.Generic.Queue[int]]::new()
+                    @(16,3,2,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+                    $script:confirmRun = if ($outcome -eq 'cancel') { 'n' } else { 'y' }
+                    $script:health = if ($outcome -eq 'fail') { 'FAIL' } else { 'PASS' }
+                    if ($outcome -eq 'save failure') { [IO.File]::WriteAllText($script:profilePath, 'invalid store') }
+                    Start-DevOpsCLI
+                    if ($outcome -ne 'save failure') { [IO.File]::Exists($script:profilePath) | Should Be $false }
+                }
+            }
+            finally { Pop-Location }
+            ($script:steps -join ',') | Should Match 'apply,verify,cleanup$'
+            ($script:messages -join ' ') | Should Match 'Deployment verified. Profile save failed'
+            [IO.File]::ReadAllText($script:profilePath) | Should Be 'invalid store'
+            Assert-MockCalled Read-Host -Scope It -Times 1 -Exactly -ParameterFilter { $Prompt -like 'Save deployment inputs*' }
+        }
+
+        It 'requires a replacement for a stale SSH alias and preserves the saved profile when the run is cancelled' {
+            $record = New-DeploymentProfileRecord ('1' * 32) 'old target' 'old-alias' $script:quickPlan
+            Write-DeploymentProfileStore (Read-DeploymentProfileStore) $record
+            $original = Read-DeploymentProfileStore
+            $script:usingSaved = $true
+            $script:confirmRun = 'n'
+            $script:menuQueue = [Collections.Generic.Queue[int]]::new()
+            @(16,3,1,1,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+            Start-DevOpsCLI
+            ($script:messages -join ' ') | Should Match 'old-alias.*unavailable'
+            ($script:steps -join ',') | Should Be 'inspect,preflight,confirm'
+            (Read-DeploymentProfileStore).Raw | Should Be $original.Raw
+            Assert-MockCalled Read-Host -Scope It -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Save deployment inputs*' }
+        }
+    }
 }
 
 Describe 'Quick Deploy SSH worker envelope' {
+    It 'distinguishes a worker state result, invalid stdout and an SSH failure' {
+        Mock Invoke-SSHCommand {
+            if ($script:workerExit -eq 0) {
+                $inputPipe = [IO.MemoryStream]::new()
+                $outputPipe = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($script:workerOutput))
+                & $StreamAction $inputPipe $outputPipe
+            }
+            [pscustomobject]@{ ExitCode = $script:workerExit; StreamFailed = $script:workerExit -ne 0; Error = 'Connection closed.' }
+        }
+        $source = [byte[]]@(1)
+        $request = @{ Action = 'inspect'; Length = $source.Length }
+        $script:workerExit = 0
+        $script:workerOutput = '{"Published":false,"Status":"ServiceNotRunning"}'
+        (Invoke-QuickDeployWorker selected $request $source).Status | Should Be ServiceNotRunning
+        $script:workerOutput = ''
+        (Invoke-QuickDeployWorker selected $request $source).Status | Should Be InvalidRemoteOutput
+        $script:workerExit = 255
+        $result = Invoke-QuickDeployWorker selected $request $source
+        $result.Status | Should Be SshFailed
+        $result.ExitCode | Should Be 255
+    }
+
     It 'uses the shared non-PTY transport and sends source bytes outside the command line' {
         $script:received = $null
         Mock Invoke-SSHCommand {
@@ -429,6 +663,19 @@ Describe 'Quick Deploy SSH worker envelope' {
 }
 
 Describe 'Quick Deploy OpenSSH terminal' {
+    It 'closes stdin on command-only batch relays and preserves the byte stream for Inspect' {
+        function Invoke-QuickDeployTestSsh {
+            $script:relayArguments = $args
+            $global:LASTEXITCODE = 0
+        }
+        Mock Get-Command { [pscustomobject]@{ Source = 'Invoke-QuickDeployTestSsh' } } -ParameterFilter { $Name -eq 'ssh.exe' }
+        Mock Invoke-SSHStream { $script:streamArguments = $Arguments }
+        $null = Invoke-SSHCommand -HostAlias selected -Command 'true' -NoRemoteTerminal -BatchMode
+        ($script:relayArguments -join ' ') | Should Match '-T -n -- selected true$'
+        $null = Invoke-SSHCommand -HostAlias selected -Command 'true' -NoRemoteTerminal -BatchMode -StreamAction {}
+        ($script:streamArguments -join ' ') | Should Match '-T -- selected true$'
+    }
+
     It 'uses the attached SSH launcher with strict OpenSSH options and a forced remote PTY' {
         $script:nativeArguments = $null
         Mock Get-Command { [pscustomobject]@{ Source = 'ssh-fixture.exe' } } -ParameterFilter { $Name -eq 'ssh.exe' }

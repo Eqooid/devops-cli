@@ -6,7 +6,8 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 ## Implemented features
 
 - Deployment Management (main menu **16**) includes Quick Deploy for one stateless
-  HTTP service, the Ubuntu readiness gate, and local plan validation.
+  HTTP service, reusable local deployment profiles, the Ubuntu readiness gate,
+  and local plan validation.
   [Quick Deploy guide](docs/user/quick-deploy.md) · [Deployment Readiness guide](docs/user/deployment-readiness.md)
 - Backup Management (main menu **15**) creates and verifies host-local backups
   of selected files and restores them to an isolated directory.

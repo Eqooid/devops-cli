@@ -1,5 +1,23 @@
 # Testing
 
+## T25a Deployment Profiles
+
+Run these suites from the repository root in separate Windows PowerShell 5.1
+processes with Pester 3.4.0.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command 'Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Remote/DeploymentProfiles.Tests.ps1 -EnableExit'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command 'Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Remote/QuickDeploy.Tests.ps1 -EnableExit'
+```
+
+The menu fixtures use the normal CLI dispatcher and mock the remote operations.
+They exercise saving verified inputs, reading them in a fresh PowerShell
+process, and confirming a v2 update with the required backup and probes.
+Storage tests exercise duplicate names, unsupported or malformed files, competing
+writes, and preservation of the last valid store after replacement fails.
+Use the [Nginx demo scenario](../user/quick-deploy.md#verify-profiles-with-the-nginx-demo)
+for live acceptance.
+
 ## T25 interactive Docker sudo retry
 
 Run the following suite files in separate Windows PowerShell 5.1 processes

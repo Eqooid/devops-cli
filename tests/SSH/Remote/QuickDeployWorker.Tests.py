@@ -80,6 +80,34 @@ class QuickDeployTests(unittest.TestCase):
         with patch.dict(inspected['NetworkSettings'], {'Ports': {'80/tcp': None}}):
             with self.assertRaisesRegex(worker.Rejected, 'RunningConfigurationMismatch'):
                 deploy.running(inspected, model)
+        for state, reason in (('exited', 'ServiceNotRunning'), ('unknown', 'InvalidDockerOutput'),
+                              (None, 'InvalidDockerOutput')):
+            with self.subTest(state=state), patch.dict(inspected['State'], {'Status': state}), \
+                    self.assertRaisesRegex(worker.Rejected, f'^{reason}$'):
+                deploy.running(inspected, model)
+
+    def test_only_a_successful_empty_listing_means_no_container(self):
+        with patch.object(os, 'geteuid', return_value=1000, create=True):
+            deploy = worker.Deployment(dict(Directory='/test/quick', Project='demo', Service='web', Token='test'))
+        with patch.object(deploy, 'docker', return_value=b''):
+            self.assertIsNone(deploy.container())
+        for response in (b'', b'null', b'{}'):
+            with self.subTest(response=response), patch.object(deploy, 'docker', side_effect=[b'a' * 64, response]), \
+                    self.assertRaisesRegex(worker.Rejected, '^InvalidDockerOutput$'):
+                deploy.container()
+        with patch.object(deploy, 'docker', side_effect=worker.Rejected('DaemonConnectionFailed')), \
+                self.assertRaisesRegex(worker.Rejected, '^DaemonConnectionFailed$'):
+            deploy.container()
+
+    def test_inspect_reports_verified_sudo_even_when_the_service_is_stopped(self):
+        request = dict(Action='inspect', Directory='/test/quick', Project='demo', Service='web', Token='test',
+                       SudoSocket='f' * 64, ExpectedUid=1000, Image='fixture/demo:v1', Length=len(SOURCE))
+        with patch.object(os, 'geteuid', return_value=1000, create=True), patch.multiple(
+                worker.Deployment, directory_checks=lambda _: None, docker=lambda *_args, **_kwargs: b'fixture',
+                config=lambda *_: {}, snapshot=lambda _: worker.require(False, 'ServiceNotRunning')):
+            result = worker.execute(request, io.BytesIO(SOURCE), prompt_for_sudo=True)
+        self.assertEqual((result['Status'], result['SudoAccess'], result['Published']),
+                         ('ServiceNotRunning', 'VERIFIED', False))
 
     def verify_publication(self, update, sudo=False):
         with tempfile.TemporaryDirectory() as directory:
@@ -191,6 +219,11 @@ class QuickDeployTests(unittest.TestCase):
                 with self.subTest(reason=reason), self.assertRaisesRegex(worker.Rejected, f'^{reason}$'):
                     process.communicate.return_value = (b'', diagnostic)
                     deploy.local_image('fixture/demo:v2')
+            process.returncode = 0
+            for output in (b'', b'null', b'{}', b'\xff'):
+                with self.subTest(output=output), self.assertRaisesRegex(worker.Rejected, '^ImageLookupFailed$'):
+                    process.communicate.return_value = (output, b'')
+                    deploy.local_image('fixture/demo:v2')
             self.assertEqual(popen.call_args.args[0][1], '-n')
             self.assertEqual(popen.call_args.args[0][-1], 'fixture/demo:v2')
 
@@ -207,19 +240,24 @@ class QuickDeployTests(unittest.TestCase):
         import pty
         import signal
 
-        for answer, accepted in ((b'yes\n', True), (b'n\n', False), (b'yes' + b' ' * 32 + b'no\n', False),
-                                 (b'\x03', None)):
+        for answer, expected in ((b'YES\r', dict(Status='OK', Published=False, Approved=True)),
+                                 (b'n\n', dict(Status='OK', Published=False, Approved=False)),
+                                 (b'yes' + b' ' * 32 + b'no\n', dict(Status='OK', Published=False, Approved=False)),
+                                 (b'\x03', dict(Status='OperatorCancelled', Published=False)),
+                                 (None, dict(Status='ConfirmationTimedOut', Published=False))):
             with self.subTest(answer=answer):
                 pid, master = pty.fork()
                 if pid == 0:
+                    if answer is None:
+                        wait_for_input = select.select
+                        worker.select.select = lambda readers, writers, errors, _: wait_for_input(readers, writers, errors, 0.1)
                     result = worker.confirm_on_terminal()
-                    expected = (dict(Status='OperatorCancelled', Published=False) if accepted is None
-                                else dict(Status='OK', Published=False, Approved=accepted))
                     os._exit(0 if result == expected else 1)
                 try:
                     self.assertTrue(select.select([master], [], [], 5)[0])
                     self.assertIn(b'Approve the displayed Quick Deploy', os.read(master, 1024))
-                    os.write(master, answer)
+                    if answer is not None:
+                        os.write(master, answer)
                     status = os.waitpid(pid, 0)[1]
                     pid = None
                     self.assertEqual(status, 0)

@@ -16,7 +16,8 @@
 | T23a | [Quick Docker Setup](user/remote-docker.md#quick-docker-setup) | Implementation complete. Precheck and cancellation verified live on `ubuntu-dev` on 2026-12-03. Live installation and post-install verification are pending. |
 | T23b | [Backup and Recovery Management](T23b-BACKUP-RECOVERY.md) | COMPLETE — VERIFIED on `ubuntu-dev` with disposable files on 2026-12-03. |
 | T24 | [Quick Pre-Deployment Check](T24-DEPLOYMENT-READINESS.md) | Implemented. Fixture verification passed. Live SSH on `ubuntu-dev` timed out. |
-| T25 | [Quick Deploy with Docker Compose](T25-QUICK-DEPLOY.md) | Implemented with fixtures. Live `ubuntu-dev` v1 deployment and v2 update remain pending. |
+| T25 | [Quick Deploy with Docker Compose](T25-QUICK-DEPLOY.md) | Complete, confirmed by the project owner. |
+| T25a | [Deployment Profiles for Quick Deploy](user/quick-deploy.md#save-and-reuse-deployment-profiles) | Implemented with fixtures. Live Nginx profile acceptance pending. |
 
 See the [T15b implementation report](T15b-SSH-AGENT-MANAGEMENT.md) and the
 [T16 implementation report](T16-REMOTE-LOG-MANAGEMENT.md).
