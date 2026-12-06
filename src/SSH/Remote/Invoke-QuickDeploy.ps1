@@ -8,7 +8,7 @@ function New-QuickDeployCommand {
         $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script))
         return "timeout --foreground --kill-after=3s 900s bash -c 'source <(printf %s $encoded | base64 -d)'"
     }
-    $limit = switch ($Request.Action) { apply { 155 }; inspect { 140 }; close { 8 }; default { 100 } }
+    $limit = switch ($Request.Action) { build_image { 630 }; build_inputs { 285 }; apply { 155 }; inspect { 140 }; close { 8 }; default { 100 } }
     $python += '; print(json.dumps(result,sort_keys=True))'
     $encodedPython = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($python))
     "timeout --kill-after=2s ${limit}s python3 -I -c 'import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))' $encodedPython $Worker $payload"
@@ -103,7 +103,7 @@ function Invoke-QuickDeployWorker {
     $failure = [pscustomobject]@{ Status = 'TransportUnverified'; Published = $null; ExitCode = $null }
     try {
         $commandRequest = $Request.Clone()
-        if ($Request.SudoSocket -and $Request.Action -ne 'cleanup') {
+        if ($Request.SudoSocket -and $Request.Action -notin 'cleanup','cleanup_build') {
             $failure.Status = 'SudoSessionLost'
             if (-not $SudoSession) { return $failure }
             if ($SudoSession.Terminal.HasExited) {
@@ -182,7 +182,8 @@ function New-QuickDeployReadinessPlan {
 function Get-QuickDeployInputError {
     param([string]$HostAlias, [System.Collections.IDictionary]$Plan, $Report)
 
-    if (@($Plan.Keys | Where-Object { $_ -notin 'ComposeFile','TargetDirectory','Project','Service','Image','HealthPath','VersionPath','ExpectedVersion' }).Count -or
+    if (@($Plan.Keys | Where-Object { $_ -notin 'ComposeFile','TargetDirectory','Project','Service','Image','HealthPath','VersionPath','ExpectedVersion','BuildContext','Dockerfile','BuildArgs','ProbePort' }).Count -or
+        ($Plan.Contains('ProbePort') -and ($Plan.ProbePort -cnotmatch '\A[1-9][0-9]{0,4}\z' -or [int]$Plan.ProbePort -gt 65535)) -or
         $HostAlias -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z' -or
         $Plan.Project -isnot [string] -or $Plan.Service -isnot [string] -or
         $Plan.Project -cnotmatch '\A[a-z0-9][a-z0-9_-]{0,62}\z' -or
@@ -223,10 +224,152 @@ function Resolve-QuickDeployComposePath {
     Get-TransferLocalPath $ComposeFile
 }
 
+function Resolve-QuickDeployBuildSettings {
+    param([System.Collections.IDictionary]$Plan)
+
+    if (-not ($Plan.Contains('BuildContext') -or $Plan.Contains('Dockerfile') -or $Plan.Contains('BuildArgs'))) { return }
+    $context = $Plan.BuildContext
+    if ($context -isnot [string] -or -not $context.Trim() -or $context -match '[\p{Cc}\p{Cf}]|^[a-z]:(?:[^\\/]|$)') {
+        throw 'Supply an explicit local Windows build-context directory.'
+    }
+    $dockerfile = $Plan.Dockerfile
+    if ($dockerfile -isnot [string] -or $dockerfile -eq '-' -or $dockerfile -cnotmatch '\A[A-Za-z0-9_. -]+(?:[\\/][A-Za-z0-9_. -]+)*\z' -or
+        $dockerfile -match '(?:^|[\\/])(?:\.{1,2}|[^\\/]*[. ])(?:[\\/]|$)') {
+        throw 'Use a relative Dockerfile path within the context, with no dot segments or components ending in a dot or space.'
+    }
+    $null = Get-TransferLocalPath $dockerfile
+    $contextPath = [IO.Path]::GetDirectoryName((Get-TransferLocalPath (Join-Path $context '__devops_context__')))
+    $settings = [ordered]@{ BuildContext = $contextPath; Dockerfile = $dockerfile.Replace('\','/') }
+    if ($Plan.Contains('BuildArgs')) {
+        if ($Plan.BuildArgs -isnot [string] -or $Plan.BuildArgs.Length -gt 1024) {
+            throw 'Enter up to 1024 characters of non-secret NAME=value build arguments.'
+        }
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $arguments = @($Plan.BuildArgs -split ' +' | Where-Object { $_ })
+        foreach ($argument in $arguments) {
+            if ($argument -cnotmatch '\A(?<name>[A-Za-z_][A-Za-z0-9_]*)=[A-Za-z0-9_./+,\-]*\z' -or
+                $Matches.name -match 'secret|token|passw|passwd|credential|auth|api_?key|private_?key|access_?key|proxy' -or
+                -not $names.Add($Matches.name)) {
+                throw 'Use unique non-secret NAME=value arguments separated by spaces. Use simple values such as APP_VERSION=v2.'
+            }
+        }
+        if ($arguments.Count) { $settings.BuildArgs = $arguments -join ' ' }
+    }
+    $settings
+}
+
+function New-QuickDeployContextArchive {
+    param($Settings, [string]$Path)
+
+    $python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $python) { throw 'Install Python 3.11 or later on Windows to package a Quick Deploy build context.' }
+    $output = & $python.Source -I (Join-Path $PSScriptRoot 'Deployment/PackQuickDeployContext.py') $Settings.BuildContext $Settings.Dockerfile $Path 2>$null
+    if ($LASTEXITCODE -ne 0) { throw 'The context packer could not run. Check that Python 3.11 or later is available.' }
+    $result = ConvertFrom-Json -InputObject $output -ErrorAction Stop
+    if ($result.ArchiveHash -cmatch '\A[a-f0-9]{64}\z' -and $result.IgnoreHash -cmatch '\A[a-f0-9]{64}\z') { return $result }
+    throw (Get-QuickDeployReason $result.Error)
+}
+
+function Test-QuickDeployComposeSnapshot {
+    param([string]$Path, [byte[]]$Source)
+
+    try {
+        if ((Get-TransferLocalFileKind $Path) -ne 'Regular') { return $false }
+        $stream = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
+        try {
+            if ($stream.Length -ne $Source.Length) { return $false }
+            $memory = [IO.MemoryStream]::new()
+            try {
+                Copy-TransferBytes $stream $memory $stream.Length
+                [Convert]::ToBase64String($memory.ToArray()) -ceq [Convert]::ToBase64String($Source)
+            } finally { $memory.Dispose() }
+        } finally { $stream.Dispose() }
+    } catch { $false }
+}
+
+function Invoke-QuickDeployImagePreparation {
+    param(
+        [hashtable]$Ssh, [hashtable]$Request, $SudoSession, $Build, [string]$Archive, [string]$ArchiveHash,
+        [string]$ComposePath, [byte[]]$ComposeBytes, $Report
+    )
+
+    $call = $Request.Clone()
+    $call.ArchiveHash = $ArchiveHash
+    $call.Dockerfile = $Build.Dockerfile
+    if ($Build.BuildArgs) { $call.BuildArgs = @($Build.BuildArgs.Split(' ')) }
+    $base = if ($Request.Directory -ceq '/tmp') { '/var/tmp' } else { '/tmp' }
+    $stage = "$base/.devops-quick-build-$($Request.Token)"
+    $Report.Status = 'FAILED'
+    $Report.Stage = 'ImageUpload'
+    Write-DevOpsMessage 'Uploading the approved Docker build context to private Ubuntu staging.' -Level INFO
+    $call.Action = 'prepare_build'
+    $prepared = Invoke-QuickDeployWorker @Ssh -Request $call -SudoSession $SudoSession
+    if ($prepared.Status -cne 'OK') {
+        $Report.Reason = Get-QuickDeployReason $prepared.Status
+        if ($null -eq $prepared.Published -or $prepared.Status -in 'StateUnverified','OperatorCancelled') {
+            $Report.BuildStagingPath = $stage
+            $Report.BuildCleanupStatus = 'UNCONFIRMED'
+        }
+        return $false
+    }
+    $Report.BuildStagingPath = $stage
+    try {
+        $transfer = Invoke-RemoteFileTransfer -HostAlias $Ssh.HostAlias -Direction Upload -Source $Archive `
+            -Destination "$stage/context.tar.gz" -OverwritePolicy FailIfExists -PrepareAuthentication:$Ssh.InteractiveAuthentication
+        if (-not $transfer.Success) {
+            $Report.Reason = "Build context upload failed ($($transfer.Status), $($transfer.Code))."
+            return $false
+        }
+        $Report.Stage = 'ImageBuild'
+        if (-not (Test-QuickDeployComposeSnapshot $ComposePath $ComposeBytes)) {
+            $Report.Reason = 'The local Compose bytes changed after review. Review a fresh plan.'
+            return $false
+        }
+        Write-DevOpsMessage "Building $($Request.Image) on the verified Ubuntu Docker daemon." -Level INFO
+        $call.Action = 'build_image'
+        $built = Invoke-QuickDeployWorker @Ssh -Request $call -SudoSession $SudoSession
+        if ($built.Status -cne 'OK') {
+            $Report.Reason = Get-QuickDeployReason $built.Status
+            return $false
+        }
+        $digests = @($built.BuildDigests)
+        if ($digests.Count -notin 1,2 -or @($digests | Where-Object { $_ -cnotmatch '\Asha256:[a-f0-9]{64}\z' }).Count) {
+            $Report.Reason = Get-QuickDeployReason InvalidBuildOutput
+            return $false
+        }
+        $Report.Stage = 'ImageVerification'
+        Write-DevOpsMessage "Verifying the built image ID for $($Request.Image)." -Level INFO
+        $call.Action = 'verify_image'
+        $call.BuildDigests = $digests
+        $verified = Invoke-QuickDeployWorker @Ssh -Request $call -SudoSession $SudoSession
+        if ($verified.Status -cne 'OK') {
+            $Report.Reason = Get-QuickDeployReason $verified.Status
+            return $false
+        }
+        if ($verified.ImageId -cnotmatch '\Asha256:[a-f0-9]{64}\z' -or $verified.ImageId -cnotin $digests) {
+            $Report.Reason = Get-QuickDeployReason BuiltImageMismatch
+            return $false
+        }
+        $Report.ApprovedImageId = $verified.ImageId
+        $Report.LastVerified = 'Built image ID and requested tag verified on the approved Docker daemon'
+        return $true
+    } finally {
+        $call.Action = 'cleanup_build'
+        $removed = Invoke-QuickDeployWorker @Ssh -Request $call
+        if ($removed.Status -ceq 'OK') {
+            $Report.BuildStagingPath = $null
+            $Report.BuildCleanupStatus = 'VERIFIED'
+        } else {
+            $Report.BuildCleanupStatus = 'UNCONFIRMED'
+            $Report.Uncertainty = "Build staging cleanup is unconfirmed ($(Get-QuickDeployReason $removed.Status))."
+        }
+    }
+}
+
 function Invoke-QuickDeploy {
     <#
     .SYNOPSIS
-        Deploys and verifies a single prebuilt Compose service on an already selected Ubuntu host.
+        Prepares the image when needed and deploys a single Compose service on a selected Ubuntu host.
     .DESCRIPTION
         ConfirmDeployment receives the preview and an optional reader for the active SSH terminal.
         It must return a single Boolean true to approve writes.
@@ -240,6 +383,8 @@ function Invoke-QuickDeploy {
         [Parameter(Mandatory=$true)][scriptblock]$ConfirmDeployment,
         [scriptblock]$PresentPreflight,
         [scriptblock]$ApproveDockerSudo,
+        [scriptblock]$ReadBuildSettings,
+        $ResolvedCompose,
         [switch]$InteractiveAuthentication
     )
 
@@ -253,10 +398,12 @@ function Invoke-QuickDeploy {
         DockerMode = 'Ordinary'; OrdinaryDockerAccess = 'UNVERIFIED'; SudoDockerAccess = 'NOT REQUESTED'
         InspectionCode = $null; InspectionExitCode = $null
         LastVerified = 'None'; Health = $null; Version = $null; ObservedImageId = $null
-        Observation = $null; StagingPath = $null; Uncertainty = $null
+        Observation = $null; StagingPath = $null; BuildStagingPath = $null; BuildCleanupStatus = 'NOT RUN'; BuildSettings = $null
+        ImageAction = $null; Uncertainty = $null
     }
     $report.Reason = Get-QuickDeployInputError $HostAlias $Plan $report
     if ($report.Reason) { return $report }
+    $planSnapshot = $Plan | ConvertTo-Json -Depth 5 -Compress
     $readinessPlan = New-QuickDeployReadinessPlan $Plan
     $healthPath = $Plan.HealthPath
     $versionPath = $Plan.VersionPath
@@ -267,9 +414,20 @@ function Invoke-QuickDeploy {
         try {
             if ($stream.Length -lt 1 -or $stream.Length -gt 65536) { throw 'Invalid file size' }
             $memory = [IO.MemoryStream]::new()
-            try { Copy-TransferBytes $stream $memory $stream.Length; $source = $memory.ToArray() }
+            try { Copy-TransferBytes $stream $memory $stream.Length; $original = $memory.ToArray() }
             finally { $memory.Dispose() }
         } finally { $stream.Dispose() }
+        $source = $original
+        if ($ResolvedCompose) {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $hash = [BitConverter]::ToString($sha.ComputeHash($original)).Replace('-', '').ToLowerInvariant() }
+            finally { $sha.Dispose() }
+            if ($hash -cne $ResolvedCompose.SourceHash -or $Plan.Service -cne $ResolvedCompose.Service -or $Plan.Image -cne $ResolvedCompose.Image) {
+                $report.Reason = 'Selected Compose inputs changed during discovery. Review the file again.'
+                return $report
+            }
+            $source = [Convert]::FromBase64String($ResolvedCompose.Runtime)
+        }
         $versionHash = $null
         if ($versionPath) {
             $expected = [Text.UTF8Encoding]::new($false, $true).GetBytes($Plan.ExpectedVersion.TrimEnd([char[]]"`r`n"))
@@ -288,7 +446,11 @@ function Invoke-QuickDeploy {
         Image = $Plan.Image; Token = $token; Length = $source.Length
     }
     $ssh = @{ HostAlias = $HostAlias; InteractiveAuthentication = $InteractiveAuthentication }
+    if ($Plan.ProbePort) { $request.ProbePort = $Plan.ProbePort }
     $sudoSession = $null
+    $archive = $null
+    $repacked = $null
+    $effectiveFile = $null
     try {
         $report.Stage = 'Inspect'
         if ($InteractiveAuthentication) { Initialize-SSHAuthentication -HostAlias $HostAlias }
@@ -335,6 +497,12 @@ function Invoke-QuickDeploy {
         if ($report.DockerMode -eq 'Ordinary') { $report.OrdinaryDockerAccess = 'VERIFIED' }
         $report.DeploymentType = $approved.Previous.Type
         $report.ApprovedImageId = $approved.Model.ImageId
+        $report.InspectionCode = $approved.ImageStatus
+        if ($approved.ImageStatus -ceq 'OK' -and $report.ApprovedImageId -cnotmatch '\Asha256:[a-f0-9]{64}\z') {
+            $report.InspectionCode = 'InvalidImageOutput'
+            $report.Reason = Get-QuickDeployReason $report.InspectionCode
+            return $report
+        }
         $report.PublishedBinding = "$($approved.Model.HostIP):$($approved.Model.Port) -> $($approved.Model.ContainerPort)/tcp"
         $report.ProbeOrigin = "Ubuntu target loopback http://127.0.0.1:$($approved.Model.Port)"
         $report.LastVerified = 'Intended Compose model and previous project state observed'
@@ -342,9 +510,9 @@ function Invoke-QuickDeploy {
         $readinessPlan.AllowCreateTarget = $report.DeploymentType -eq 'First'
         $readinessPlan.MinimumFreeBytes = [long]$source.Length
         $readinessPlan.MinimumFreeInodes = 3
-        if ($report.DeploymentType -eq 'First' -or $approved.Previous.Model.Port -ne $approved.Model.Port) {
-            $readinessPlan.RequiredPorts = @([int]$approved.Model.Port)
-        }
+        $bindings = if ($approved.Model.Bindings) { $approved.Model.Bindings } else { $approved.Model }
+        $oldBindings = if ($approved.Previous.Model.Bindings) { $approved.Previous.Model.Bindings } else { $approved.Previous.Model }
+        $readinessPlan.RequiredPorts = @($bindings | Where-Object { $_.Port -notin $oldBindings.Port } | ForEach-Object { [int]$_.Port })
         if ($report.DeploymentType -eq 'Update') {
             # For a reused port, only Docker can attribute the existing binding to this Compose project.
             $readinessPlan.BackupFiles = @($report.Destination)
@@ -352,7 +520,11 @@ function Invoke-QuickDeploy {
             $report.PreviousImageId = $approved.Previous.Runtime.ImageId
         }
         $report.Stage = 'Preflight'
+        $missingImage = $approved.ImageStatus -ceq 'ImageUnavailable'
         $dockerOptions = @{}
+        if ($approved.ImageStatus -cin 'OK','ImageUnavailable') {
+            $dockerOptions.QuickDeployImageState = if ($missingImage) { 'Missing' } else { 'Cached' }
+        }
         $dockerCheck = @{ Status = $null; ImageFailure = $null }
         if ($sudoSession) {
             $dockerOptions.DockerSudoSocket = $request.SudoSocket
@@ -379,12 +551,16 @@ function Invoke-QuickDeploy {
             $report.Reason = Get-QuickDeployReason $dockerCheck.Status
             return $report
         }
-        if ($approved.ImageStatus -cne 'OK' -or $dockerCheck.ImageFailure) {
+        if ($approved.ImageStatus -cnotin 'OK','ImageUnavailable' -or
+            ($dockerCheck.ImageFailure -and -not ($missingImage -and $dockerCheck.ImageFailure -ceq 'ImageUnavailable')) -or
+            ($missingImage -and $sudoSession -and $dockerCheck.ImageFailure -cne 'ImageUnavailable')) {
             $report.Stage = 'Image'
-            $imageFailure = if ($approved.ImageStatus -cne 'OK') { $approved.ImageStatus } else { $dockerCheck.ImageFailure }
+            $imageFailure = if ($approved.ImageStatus -cnotin 'OK','ImageUnavailable') { $approved.ImageStatus }
+                elseif ($dockerCheck.ImageFailure) { $dockerCheck.ImageFailure } else { 'ImageStateChanged' }
+            $report.InspectionCode = $imageFailure
             $report.Reason = Get-QuickDeployReason $imageFailure
             if ($imageFailure -ceq 'ImageUnavailable') {
-                $report.Reason += " Required prebuilt image: $($Plan.Image)."
+                $report.Reason += " Review a fresh plan for '$($request.Image)'."
             }
             return $report
         }
@@ -398,6 +574,54 @@ function Invoke-QuickDeploy {
             return $report
         }
         $report.LastVerified = 'T24 readiness, target project state and intended local image'
+        $report.ImageAction = if ($missingImage) { 'Build settings required' } else { 'Reuse verified cached image' }
+        $build = $null
+        if ($missingImage) {
+            $report.Stage = 'Image'
+            $report.LastVerified = 'T24 readiness, target project state and confirmed image cache miss'
+            $report.ApprovedImageId = $null
+            if ($request.Image.Contains('@')) {
+                $report.Reason = 'The requested digest is missing. Remote builds require an explicit image tag.'
+                return $report
+            }
+            try {
+                $build = Resolve-QuickDeployBuildSettings $Plan
+                if (-not $build) {
+                    $folder = [IO.Path]::GetDirectoryName($path)
+                    if ((Get-TransferLocalFileKind (Join-Path $folder 'Dockerfile')) -eq 'Regular') {
+                        $build = Resolve-QuickDeployBuildSettings @{ BuildContext = $folder; Dockerfile = 'Dockerfile' }
+                    }
+                }
+                if (-not $build -and $ReadBuildSettings) {
+                    $terminalInput = $null
+                    if ($sudoSession) {
+                        $terminalInput = {
+                            $inputRequest = $request.Clone()
+                            $inputRequest.Action = 'build_inputs'
+                            Invoke-QuickDeployWorker @ssh -Request $inputRequest -SudoSession $sudoSession
+                        }
+                    }
+                    $inputs = & $ReadBuildSettings $request.Image $terminalInput
+                    if ($inputs) { $build = Resolve-QuickDeployBuildSettings $inputs }
+                    else {
+                        $report.Status = 'CANCELLED'
+                        $report.Reason = 'The requested image is absent and build setup was cancelled.'
+                        return $report
+                    }
+                }
+                if (-not $build) {
+                    $report.Reason = "Image '$($request.Image)' is absent. Supply a local build context and Dockerfile to build it."
+                    return $report
+                }
+                $archive = [IO.Path]::GetTempFileName()
+                $snapshot = New-QuickDeployContextArchive $build $archive
+                $report.BuildSettings = $build
+                $report.ImageAction = 'Upload context and build on Ubuntu'
+            } catch {
+                $report.Reason = $_.Exception.Message
+                return $report
+            }
+        }
 
         $staging = "$($request.Directory)/.devops-quick-$token/compose.yaml"
         $backupId = $null
@@ -405,8 +629,13 @@ function Invoke-QuickDeploy {
         else { $backupId = [guid]::NewGuid().ToString('N') }
         $preview = [pscustomobject][ordered]@{
             Target = $HostAlias; Project = $report.Project; Service = $report.Service; Type = $report.DeploymentType
+            ComposeFile = $path; EffectiveModelHash = $approved.Model.ModelHash
+            EffectiveService = $(if ($ResolvedCompose) { $ResolvedCompose.Summary | ConvertTo-Json -Depth 8 -Compress })
+            PublishedPorts = @($bindings | ForEach-Object { "$($_.HostIP):$($_.Port) -> $($_.ContainerPort)/tcp" }) -join ', '
             PreviousVersion = $report.PreviousVersion; PreviousImageId = $report.PreviousImageId
-            IntendedVersion = $report.RequestedVersion; IntendedImageId = $report.ApprovedImageId
+            IntendedVersion = $report.RequestedVersion; ImageAction = $report.ImageAction
+            IntendedImageId = if ($build) { 'PENDING BUILD' } else { $report.ApprovedImageId }
+            BuildContext = $build.BuildContext; Dockerfile = $build.Dockerfile; BuildArgs = $build.BuildArgs
             Destination = $report.Destination; PublishedBinding = $report.PublishedBinding
             Staging = $staging; ProbeOrigin = $report.ProbeOrigin
             HealthPath = $healthPath; VersionPath = $versionPath
@@ -451,9 +680,29 @@ function Invoke-QuickDeploy {
         Write-DevOpsMessage 'Deployment approval accepted. Rechecking the reviewed plan.' -Level INFO
 
         $report.Stage = 'Recheck'
+        if (($Plan | ConvertTo-Json -Depth 5 -Compress) -cne $planSnapshot -or
+            -not (Test-QuickDeployComposeSnapshot $path $original)) {
+            $report.Reason = 'Deployment inputs or local Compose bytes changed after review. Review a fresh plan.'
+            return $report
+        }
+        if ($build) {
+            try {
+                $repacked = [IO.Path]::GetTempFileName()
+                $latest = New-QuickDeployContextArchive $build $repacked
+                if ($latest.ArchiveHash -cne $snapshot.ArchiveHash -or $latest.IgnoreHash -cne $snapshot.IgnoreHash) {
+                    throw 'The build context or Docker ignore rules changed after review. Review a fresh plan.'
+                }
+                [IO.File]::Delete($repacked)
+                $repacked = $null
+            } catch {
+                $report.Reason = $_.Exception.Message
+                return $report
+            }
+        }
         $current = Invoke-QuickDeployWorker @ssh -Request $request -Source $source -SudoSession $sudoSession
-        if ($current.Status -cne 'OK' -or $current.ImageStatus -cne 'OK') {
-            $code = if ($current.Status -cne 'OK') { $current.Status } else { $current.ImageStatus }
+        if ($current.Status -cne 'OK' -or $current.ImageStatus -cne $approved.ImageStatus) {
+            $code = if ($current.Status -cne 'OK') { $current.Status }
+                elseif ($current.ImageStatus -ceq 'OK') { 'ImageStateChanged' } else { $current.ImageStatus }
             if ($code -ceq 'OperatorCancelled') { $report.Status = 'CANCELLED' }
             $report.Reason = Get-QuickDeployReason $code
             return $report
@@ -470,6 +719,19 @@ function Invoke-QuickDeploy {
         }
         $request.Remove('Length')
         $request.Approved = @{ Identity = $approved.Identity; Model = $approved.Model; Previous = $approved.Previous }
+        if ($build) {
+            if (-not (Invoke-QuickDeployImagePreparation $ssh $request $sudoSession $build $archive $snapshot.ArchiveHash $path $original $report)) {
+                return $report
+            }
+            $request.Approved.Model | Add-Member -NotePropertyName ImageId -NotePropertyValue $report.ApprovedImageId -Force
+            if (($Plan | ConvertTo-Json -Depth 5 -Compress) -cne $planSnapshot -or
+                -not (Test-QuickDeployComposeSnapshot $path $original)) {
+                $report.Status = 'BLOCKED'
+                $report.Stage = 'Recheck'
+                $report.Reason = 'Deployment inputs or local Compose bytes changed after review. Review a fresh plan.'
+                return $report
+            }
+        }
         if ($backupId) {
             $report.Stage = 'Backup'
             if ($sudoSession -and $sudoSession.Terminal.HasExited) {
@@ -525,7 +787,17 @@ function Invoke-QuickDeploy {
                 $report.Reason = Get-QuickDeployReason SudoSessionLost
                 return $report
             }
-            $transfer = Invoke-RemoteFileTransfer -HostAlias $HostAlias -Direction Upload -Source $path -Destination $staging `
+            if (-not (Test-QuickDeployComposeSnapshot $path $original)) {
+                $report.Reason = 'The selected Compose file changed. Review a fresh plan.'
+                return $report
+            }
+            $upload = $path
+            if ($ResolvedCompose) {
+                $effectiveFile = [IO.Path]::GetTempFileName()
+                [IO.File]::WriteAllBytes($effectiveFile, $source)
+                $upload = $effectiveFile
+            }
+            $transfer = Invoke-RemoteFileTransfer -HostAlias $HostAlias -Direction Upload -Source $upload -Destination $staging `
                 -OverwritePolicy FailIfExists -PrepareAuthentication:$ssh.InteractiveAuthentication
             if (-not $transfer.Success) {
                 $cleanup = -not ($transfer.PublicationUnconfirmed -or $transfer.CleanupStatus -in 'Failed','Unconfirmed')
@@ -539,6 +811,11 @@ function Invoke-QuickDeploy {
             }
             $report.LastVerified = 'T22 published the private staged copy'
             $report.Stage = 'Apply'
+            if (($Plan | ConvertTo-Json -Depth 5 -Compress) -cne $planSnapshot -or
+                -not (Test-QuickDeployComposeSnapshot $path $original)) {
+                $report.Reason = 'Deployment inputs changed before Compose apply. Review a fresh plan.'
+                return $report
+            }
             $request.Action = 'apply'
             $applied = Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $sudoSession
             if ($applied.Status -cne 'OK') {
@@ -607,6 +884,12 @@ function Invoke-QuickDeploy {
             }
         }
     } finally {
+        foreach ($file in $archive, $repacked, $effectiveFile) {
+            if ($file) {
+                try { [IO.File]::Delete($file) }
+                catch { $report.Uncertainty = "$($report.Uncertainty) Local temporary file cleanup is unconfirmed.".Trim() }
+            }
+        }
         if ($sudoSession) { Stop-QuickDeploySudoSession $HostAlias $request $sudoSession }
     }
 }
@@ -617,10 +900,32 @@ function Get-QuickDeployReason {
         InvalidCompose { 'Installed Compose did not validate the file.' }
         UnsupportedComposeSource { 'Compose source uses syntax or settings outside the supported Quick Deploy file format.' }
         UnsupportedComposeModel { 'The effective Compose model does not match the supported single-service configuration.' }
-        UnsupportedPortBinding { 'The effective configuration must publish one fixed IPv4 TCP port.' }
+        UnsupportedPortBinding { 'Use distinct fixed IPv4 TCP ports and select a published port for HTTP verification.' }
         ImageReferenceMismatch { 'The effective Compose image differs from the intended image reference.' }
         ImageUnavailable { 'The intended image is missing from the target Docker daemon cache.' }
         ImageLookupFailed { 'Docker could not verify the image-cache lookup. Check Docker access and retry on the same local daemon.' }
+        InvalidImageOutput { 'Docker image inspection did not return a valid image ID and configuration.' }
+        ImageAccessDenied { 'Docker denied authorization for the image-cache lookup.' }
+        ImageStateChanged { 'The requested tag changed after inspection. Review a fresh deployment plan.' }
+        UnsafeBuildPath { 'Use a readable regular context and Dockerfile. Junctions, special files and links outside the context cannot be staged.' }
+        DockerfileUnavailable { 'The selected Dockerfile is unavailable. Match its name and letter case within the context.' }
+        DockerfileExcluded { 'The selected Dockerfile is excluded by Docker ignore rules. Include that file before retrying.' }
+        InvalidDockerignore { 'The Docker ignore file contains an invalid pattern.' }
+        ContextUnreadable { 'The context or its Docker ignore rules could not be read and archived. Check the paths, UTF-8 rules, and local free space.' }
+        ContextCredentialFile { 'The context includes a likely credential file. Exclude it with Docker ignore rules before retrying.' }
+        BuildStageUnavailable { 'The private Ubuntu build staging directory could not be created or verified.' }
+        BuildArchiveMismatch { 'The uploaded archive does not match the approved build context.' }
+        BuildContextFormatRejected { 'Docker did not recognize the uploaded archive as a build context.' }
+        BuildTimedOut { 'The remote Docker build exceeded its time limit.' }
+        ImageBuildFailed { 'Docker build failed. Check Docker build support, Dockerfile instructions, base image access, and remote disk space.' }
+        BuildOutOfSpace { 'Docker reported exhausted disk space or quota during the build.' }
+        BuildDockerfileError { 'Docker could not read or parse the selected Dockerfile.' }
+        BuildBaseImageUnavailable { 'Docker could not resolve or access a base image.' }
+        BuildToolUnavailable { 'The Ubuntu Docker build tooling is unavailable.' }
+        InvalidBuildArguments { 'Docker build inputs could not be read or validated.' }
+        InvalidBuildOutput { 'Docker build did not report a verifiable image ID.' }
+        BuiltImageMismatch { 'The requested tag does not resolve to the image ID reported by the build.' }
+        BuildCleanupUnverified { 'The run-owned build staging directory could not be verified or removed.' }
         ImageDeclaresVolumes { 'The intended image declares a volume and would create persistent state.' }
         ProjectConflict { 'Existing project resources or deployment files could not be attributed to the intended project and service.' }
         ConfigHashUnverified { 'Installed Compose did not return a verifiable service configuration hash.' }

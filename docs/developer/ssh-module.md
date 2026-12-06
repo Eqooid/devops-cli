@@ -47,6 +47,32 @@ All CRUD functions use `Join-Path $HOME '.ssh'` and file `config`; they expose n
 `Invoke-SSHCommand` tries `Get-Command ssh.exe` then `Get-Command ssh` without
 that type filter.
 
+## Invoke-QuickDeploy
+
+`Invoke-QuickDeploy -HostAlias <alias> -Plan <dictionary> -ConfirmDeployment
+<scriptblock>` deploys one Compose service. The confirmation receives the plan
+preview and an optional reader for the attached sudo terminal. It must return
+Boolean `$true` before any remote writes.
+
+Both Quick Deploy menu entries and the profile editor select an exact file.
+`ResolveQuickDeployCompose.py` checks local YAML references before running
+the Windows Compose v2 client with a reduced environment and an empty env
+file. The menu supplies `-ResolvedCompose` with the source digest and frozen
+runtime configuration. Deployment rechecks the selected bytes and sends the
+runtime configuration through the existing remote inspection and apply gates.
+Profiles store the resolved file path and an optional `ProbePort`.
+
+For a confirmed cache miss, supply `BuildContext` and `Dockerfile` in the plan,
+with optional `BuildArgs` as a space-separated string of non-secret
+`NAME=value` pairs. Alternatively, `-ReadBuildSettings` receives the requested
+image and an optional terminal input reader. It returns a dictionary containing
+those fields, or no value to cancel. After approval, the worker verifies the
+archive hash and checks the built tag against the builder's digest evidence.
+The result reports the image action, approved image ID, stage and build staging
+cleanup alongside the backup and probe results.
+[Quick Deploy plan example](../T25-QUICK-DEPLOY.md#integration) ·
+[Build settings](../user/quick-deploy.md#build-an-image-on-ubuntu)
+
 ## Invoke-RemoteFileTransfer
 
 Use the alias of an already-selected profile. Quick Deploy can call the same

@@ -110,6 +110,21 @@ Describe 'Deployment preflight' {
         $finding = $unavailable.Checks | Where-Object Check -eq Source.ImageCache
         $finding.Status | Should Be UNVERIFIED
         $finding.Reason | Should Match 'requires fresh authentication'
+        $deferred = Invoke-DeploymentPreflight selected $script:plan -DockerSudoSocket $socketId -QuickDeployImageState Missing -QuickDeployDockerCheck {
+            [pscustomobject]@{ Checks = @(
+                [pscustomobject]@{ Check = 'DockerCli'; Status = 'OK'; Observations = @{ Available = $true } }
+                [pscustomobject]@{ Check = 'Compose'; Status = 'OK'; Observations = @{ Available = $true } }
+                [pscustomobject]@{ Check = 'Daemon'; Status = 'OK'; Observations = @{ Accessible = $true } }
+                [pscustomobject]@{ Check = 'ImageCache'; Status = 'FAILED'; Reason = 'ImageUnavailable' }
+            ) }
+        }
+        ($deferred.Checks | Where-Object Check -eq Source.ImageCache).Reason | Should Match 'after approval'
+        $deferred.Status | Should Match '^READY'
+        $unavailable = Invoke-DeploymentPreflight selected $script:plan -DockerSudoSocket $socketId -QuickDeployImageState Missing -QuickDeployDockerCheck {
+            [pscustomobject]@{ FailureMessage = 'Ubuntu sudo requires fresh authentication.' }
+        }
+        $unavailable.Status | Should Be BLOCKED
+        ($unavailable.Checks | Where-Object Check -eq Source.ImageCache).Status | Should Be UNVERIFIED
     }
 
     It 'validates a ready artifact plan, uses one SSH alias, and safely quotes the literal path' {

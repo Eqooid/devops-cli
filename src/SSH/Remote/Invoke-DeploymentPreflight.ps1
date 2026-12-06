@@ -162,7 +162,7 @@ function Get-DeploymentMaintenanceFindings {
 
 function Get-DeploymentCollectorFindings {
     param([string]$HostAlias, $Inputs, [bool]$Connected, [switch]$InteractiveAuthentication, $Unavailable, [string]$DestinationState,
-        [string]$DockerSudoSocket, [scriptblock]$QuickDeployDockerCheck)
+        [string]$DockerSudoSocket, [scriptblock]$QuickDeployDockerCheck, [switch]$QuickDeployImageMissing)
 
     $options = @{ HostAlias = $HostAlias; PrepareAuthentication = $InteractiveAuthentication }
     $health = Invoke-DeploymentRead $Connected { Get-RemoteServerHealth @options -Check Quick }
@@ -286,7 +286,9 @@ function Get-DeploymentCollectorFindings {
             if ($cache.Status -eq 'OK') {
                 New-DeploymentFinding Source.ImageCache $true PASS 'The image resolved on the verified local daemon in the approved sudo mode.' $cache
             } else {
-                if ($cache.Reason -ceq 'ImageUnavailable') {
+                if ($cache.Reason -ceq 'ImageUnavailable' -and $QuickDeployImageMissing) {
+                    New-DeploymentFinding Source.ImageCache $false PASS 'The image is confirmed absent. Quick Deploy requires image preparation and verification after approval.' $cache
+                } elseif ($cache.Reason -ceq 'ImageUnavailable') {
                     New-DeploymentFinding Source.ImageCache $true FAIL "The approved local daemon is missing the prebuilt image '$($Inputs.ImageReference)'." $cache 'Make the prebuilt image available on that daemon and retry.'
                 } else {
                     $reason = if ($cache.Message) { $cache.Message } elseif ($docker.FailureMessage) { $docker.FailureMessage }
@@ -312,7 +314,8 @@ function Invoke-DeploymentPreflight {
         [System.Collections.IDictionary]$Plan,
         [switch]$InteractiveAuthentication,
         [ValidatePattern('\A[0-9a-f]{64}\z')][string]$DockerSudoSocket,
-        [scriptblock]$QuickDeployDockerCheck
+        [scriptblock]$QuickDeployDockerCheck,
+        [ValidateSet('Cached','Missing')][string]$QuickDeployImageState
     )
 
     $started = [DateTimeOffset]::UtcNow
@@ -337,7 +340,7 @@ function Invoke-DeploymentPreflight {
 
     $inputs = $validation.Inputs
     if ($InteractiveAuthentication) { Initialize-SSHAuthentication -HostAlias $HostAlias }
-    $probe = Invoke-DeploymentRead $true { Invoke-DeploymentProbe $HostAlias $inputs -InteractiveAuthentication:$InteractiveAuthentication -SkipOrdinaryImage:([bool]$DockerSudoSocket) }
+    $probe = Invoke-DeploymentRead $true { Invoke-DeploymentProbe $HostAlias $inputs -InteractiveAuthentication:$InteractiveAuthentication -SkipOrdinaryImage:([bool]$DockerSudoSocket -or [bool]$QuickDeployImageState) }
     $connected = $probe.Frames.SSH.State -eq 'OK' -and $probe.Frames.SSH.Data -cmatch '\A[0-9]{1,10}\z'
     $unavailable = if (-not $connected) { 'SSH command execution was not verified.' } else { '' }
     $frames = if ($connected) { $probe.Frames } else { @{} }
@@ -347,7 +350,11 @@ function Invoke-DeploymentPreflight {
         } else {
             New-DeploymentFinding Source.ImageReference $true PASS 'The image reference passed local syntax validation.'
             if (-not $DockerSudoSocket) {
-                if ($frames.ImageCache.State -eq 'OK') {
+                if ($QuickDeployImageState -eq 'Missing' -and $connected) {
+                    New-DeploymentFinding Source.ImageCache $false PASS 'Quick Deploy confirmed the image is absent. Image preparation and verification are pending.'
+                } elseif ($QuickDeployImageState -eq 'Cached' -and $connected) {
+                    New-DeploymentFinding Source.ImageCache $false PASS 'Quick Deploy verified the cached image ID on the local Docker daemon.'
+                } elseif ($frames.ImageCache.State -eq 'OK') {
                     New-DeploymentFinding Source.ImageCache $false PASS 'The image reference resolved in the local Docker engine cache.'
                 } else {
                     New-DeploymentFinding Source.ImageCache $false UNVERIFIED "The image was not verified in the local engine cache. Registry availability and pull authorization were not tested. $unavailable" $null 'Verify image availability for the approved deployment.'
@@ -368,7 +375,7 @@ function Invoke-DeploymentPreflight {
             New-DeploymentFinding SSH $true UNVERIFIED $reason @{ ExitCode = $probe.ExitCode; SshFailure = $probe.SshFailure } 'Verify network access, host trust, authentication and required Ubuntu shell tooling.'
         }
         Get-DeploymentHostFindings $inputs $frames $unavailable
-        Get-DeploymentCollectorFindings $HostAlias $inputs $connected -InteractiveAuthentication:$InteractiveAuthentication -Unavailable $unavailable -DestinationState $frames.Destination.State -DockerSudoSocket $DockerSudoSocket -QuickDeployDockerCheck $QuickDeployDockerCheck
+        Get-DeploymentCollectorFindings $HostAlias $inputs $connected -InteractiveAuthentication:$InteractiveAuthentication -Unavailable $unavailable -DestinationState $frames.Destination.State -DockerSudoSocket $DockerSudoSocket -QuickDeployDockerCheck $QuickDeployDockerCheck -QuickDeployImageMissing:($QuickDeployImageState -eq 'Missing')
         if ($inputs.Deployment -eq 'First') {
             if ($frames.FirstState.State -in @('Absent','Empty')) {
                 New-DeploymentFinding Backup $false 'NOT APPLICABLE' 'The first deployment target was verified empty or absent.'

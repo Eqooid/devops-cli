@@ -29,9 +29,14 @@ function New-DeploymentProfileRecord {
         Image = $Plan.Image
         HealthPath = $Plan.HealthPath
     }
+    if ($Plan.ProbePort) { $inputs.ProbePort = $Plan.ProbePort }
     if ($Plan.VersionPath -or $Plan.ExpectedVersion) {
         $inputs.VersionPath = $Plan.VersionPath
         $inputs.ExpectedVersion = $Plan.ExpectedVersion
+    }
+    $build = Resolve-QuickDeployBuildSettings $Plan
+    if ($build) {
+        foreach ($key in $build.Keys) { $inputs[$key] = $build[$key] }
     }
     $issue = Get-QuickDeployInputError $HostAlias $inputs
     if ($issue) { throw $issue }
@@ -65,8 +70,9 @@ function Read-DeploymentProfileStore {
             }
             if ($plan.ComposeFile -notmatch '^[a-z]:\\') { throw 'A profile ComposeFile must be an absolute Windows path.' }
             $profile = New-DeploymentProfileRecord $record.Id $record.Name $record.HostAlias $plan
-            if ($profile.Plan.Count -ne $plan.Count -or $profile.Plan.ComposeFile -cne $plan.ComposeFile) {
-                throw 'A profile has noncanonical inputs or incomplete optional version fields.'
+            if ($profile.Plan.Count -ne $plan.Count -or
+                @($plan.Keys | Where-Object { $profile.Plan[$_] -cne $plan[$_] }).Count) {
+                throw 'A profile has noncanonical inputs or incomplete optional fields.'
             }
             $ids[$record.Id] = $true
             $names[$record.Name] = $true

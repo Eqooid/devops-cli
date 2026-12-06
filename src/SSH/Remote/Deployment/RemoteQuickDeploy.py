@@ -44,13 +44,22 @@ def serialized(value):
 
 
 def validate_source(data):
+    require(0 < len(data) <= MAX_FILE, 'InvalidCompose')
+    if data.startswith(b'{'):
+        # Local Compose discovery freezes one self-contained service as JSON (valid YAML).
+        parsed = json.loads(data)
+        require(set(parsed) == {'services'} and isinstance(parsed['services'], dict) and
+                len(parsed['services']) == 1, 'UnsupportedComposeSource')
+        name, service = next(iter(parsed['services'].items()))
+        require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}', name) and isinstance(service, dict)
+                and set(service) <= RUNTIME_FIELDS, 'UnsupportedComposeSource')
+        return
     # Restrict the YAML syntax before Compose can resolve includes, extends or external files.
     scalar = r'''(?:"[^"\\]*"|'[^']*'|[A-Za-z0-9_./:@$+{}?=, -]+)'''
     suffix = r"(?: +#.*)? *"
     patterns = (r"services:", r"name: +" + scalar, r"  [a-zA-Z0-9][a-zA-Z0-9_-]*:",
                 r"    (?:image|restart|pull_policy): +" + scalar, r"    (?:ports|environment):",
                 r"      - +" + scalar, r"      [A-Za-z_][A-Za-z0-9_]*: +" + scalar)
-    require(0 < len(data) <= MAX_FILE, 'InvalidCompose')
     try:
         lines = data.decode('utf-8-sig').split('\n')
     except UnicodeDecodeError:
@@ -64,7 +73,11 @@ def validate_source(data):
         require(any(re.fullmatch(pattern + suffix, line) for pattern in patterns), 'UnsupportedComposeSource')
 
 
-def validate_model(model, project, service, image=None):
+RUNTIME_FIELDS = {'image', 'ports', 'environment', 'restart', 'pull_policy', 'command', 'entrypoint',
+                  'working_dir', 'healthcheck'}
+
+
+def validate_model(model, project, service, image=None, probe_port=None):
     services = model.get('services', {})
     networks = model.get('networks', {})
     network = networks.get('default', {})
@@ -73,16 +86,22 @@ def validate_model(model, project, service, image=None):
             set(networks) == {'default'} and network.get('name') == project + '_default' and
             set(network) <= {'name', 'ipam'} and not network.get('ipam'), 'UnsupportedComposeModel')
     settings = services[service]
-    require(set(settings) <= {'image', 'ports', 'networks', 'environment', 'restart', 'pull_policy', 'command', 'entrypoint'} and
-            settings.get('command') is None and settings.get('entrypoint') is None and
+    require(set(settings) <= RUNTIME_FIELDS | {'networks'} and
             settings.get('networks') == {'default': None} and
             settings.get('pull_policy', 'never') == 'never', 'UnsupportedComposeModel')
     reference = settings.get('image', '')
     require(re.fullmatch(IMAGE_REF, reference), 'InvalidImageReference')
     require(image is None or image == reference, 'ImageReferenceMismatch')
     ports = settings.get('ports', [])
-    require(len(ports) == 1, 'UnsupportedPortBinding')
-    port = ports[0]
+    require(ports, 'UnsupportedPortBinding')
+    bindings = [port_binding(port) for port in ports]
+    require(len({b['Port'] for b in bindings}) == len(bindings), 'UnsupportedPortBinding')
+    selected = next((b for b in bindings if not probe_port or str(b['Port']) == str(probe_port)), None)
+    require(selected, 'UnsupportedPortBinding')
+    return dict(**selected, Image=reference, Bindings=bindings, ModelHash=digest(serialized(model)))
+
+
+def port_binding(port):
     require(set(port) <= {'target', 'published', 'protocol', 'mode', 'host_ip'} and
             port.get('mode', 'ingress') == 'ingress' and port.get('protocol', 'tcp') == 'tcp', 'UnsupportedPortBinding')
     host = port.get('host_ip', '0.0.0.0')
@@ -90,8 +109,7 @@ def validate_model(model, project, service, image=None):
     require(host in ('0.0.0.0', '127.0.0.1') and all(
             re.fullmatch(r"[0-9]{1,5}", num) and 1 <= int(num) <= 65535 for num in (published, target)),
             'UnsupportedPortBinding')
-    return dict(Image=reference, HostIP=host, Port=int(published), ContainerPort=int(target),
-                ModelHash=digest(serialized(model)))
+    return dict(HostIP=host, Port=int(published), ContainerPort=int(target))
 
 
 def probe(path, port, expected=None):
@@ -152,7 +170,7 @@ class Deployment:
         self.ordinary_access = 'UNVERIFIED'
         self.sudo_access = 'UNVERIFIED'
 
-    def docker(self, *args, code='DockerStateUnavailable', data=None, seconds=6):
+    def docker(self, *args, code='DockerStateUnavailable', data=None, stdin=None, seconds=6):
         command = ['docker', '--host', 'unix:///var/run/docker.sock']
         input_bytes = data if data is not None else b''
         if self.sudo_socket:
@@ -168,10 +186,10 @@ class Deployment:
         try:
             if self.sudo_socket:
                 # All sudo calls are direct children of the same worker for tty and ppid timestamp policies.
-                with subprocess.Popen([*command, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                with subprocess.Popen([*command, *args], stdin=stdin or subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, env=self.env) as process:
                     try:
-                        stdout, stderr = process.communicate(input_bytes, timeout=seconds)
+                        stdout, stderr = process.communicate(None if stdin else input_bytes, timeout=seconds)
                     except subprocess.TimeoutExpired:
                         try:
                             process.terminate()
@@ -182,10 +200,10 @@ class Deployment:
                     result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
             else:
                 command = ['/usr/bin/timeout', '--kill-after=2s', f'{seconds}s', *command, *args]
-                result = subprocess.run(command, input=input_bytes, capture_output=True,
-                                        timeout=seconds + 4, env=self.env)
+                input_options = {'stdin': stdin} if stdin else {'input': input_bytes}
+                result = subprocess.run(command, **input_options, capture_output=True, timeout=seconds + 4, env=self.env)
         except subprocess.TimeoutExpired:
-            raise Rejected('ComposeUnconfirmed' if code == 'ComposeUpFailed' else 'TimedOut')
+            raise Rejected({'ComposeUpFailed': 'ComposeUnconfirmed', 'ImageBuildFailed': 'BuildTimedOut'}.get(code, 'TimedOut'))
         except OSError:
             raise Rejected('ComposeUnconfirmed' if code == 'ComposeUpFailed' else ('SudoCommandFailed' if self.sudo_socket else code))
         if self.sudo_socket:
@@ -200,10 +218,27 @@ class Deployment:
                 raise Rejected('SudoFailed')
             if code != 'ComposeUpFailed' and docker_diagnostics.DAEMON_CONNECTION_ERROR.search(diagnostic):
                 raise Rejected('DaemonConnectionFailed')
-            if args[:2] == ('image', 'inspect') and docker_diagnostics.IMAGE_NOT_FOUND.search(diagnostic):
-                raise Rejected('ImageUnavailable')
+            if code == 'ImageLookupFailed':
+                if re.search(r'permission denied|access denied|authorization denied|forbidden|unauthorized', diagnostic):
+                    raise Rejected('ImageAccessDenied')
+                if (args[:2] == ('image', 'inspect') and result.returncode == 1 and result.stdout in (b'', b'\n') and
+                        re.fullmatch(r'(?:error response from daemon: |error: )?no such (?:image|object): ' +
+                                     re.escape(args[-1].lower()), diagnostic.strip())):
+                    raise Rejected('ImageUnavailable')
+            if code == 'ImageBuildFailed':
+                for pattern, reason in (
+                    ('no space left on device|disk quota exceeded', 'BuildOutOfSpace'),
+                    ('ambiguous dockerfile source|failed to peek context header from stdin|invalid tar header',
+                     'BuildContextFormatRejected'),
+                    ('dockerfile parse error|unknown instruction|failed to read dockerfile', 'BuildDockerfileError'),
+                    ('failed to resolve source metadata|pull access denied|manifest unknown', 'BuildBaseImageUnavailable'),
+                    ('buildx component is missing|buildkit is enabled but|unknown command.*build|unknown flag: --metadata-file',
+                     'BuildToolUnavailable'),
+                ):
+                    if re.search(pattern, diagnostic):
+                        raise Rejected(reason)
         if result.returncode in (124, 137, -9, -15):
-            raise Rejected('ComposeUnconfirmed' if code == 'ComposeUpFailed' else 'TimedOut')
+            raise Rejected({'ComposeUpFailed': 'ComposeUnconfirmed', 'ImageBuildFailed': 'BuildTimedOut'}.get(code, 'TimedOut'))
         require(result.returncode == 0, code)
         return result.stdout
 
@@ -214,7 +249,8 @@ class Deployment:
     def config(self, data, image=None):
         validate_source(data)
         output = self.compose('-', 'config', '--format', 'json', data=data, code='InvalidCompose')
-        model = validate_model(json.loads(output), self.project, self.service, image)
+        model = validate_model(json.loads(output), self.project, self.service, image,
+                               self.request.get('ProbePort') if image else None)
         config_hash = self.compose('-', 'config', '--hash', self.service, data=data, code='ConfigHashUnverified')
         match = re.fullmatch(re.escape(self.service) + r" ([a-f0-9]{64})\s*", config_hash.decode('ascii'))
         require(match, 'ConfigHashUnverified')
@@ -267,13 +303,21 @@ class Deployment:
         return dict(Uid=self.uid, Daemon=daemon)
 
     def local_image(self, image):
-        fields = self.docker('image', 'inspect', '--format', '{{json .}}', '--', image, code='ImageLookupFailed')
+        try:
+            fields = self.docker('image', 'inspect', '--format', '{{json .}}', '--', image, code='ImageLookupFailed')
+        except Rejected as failure:
+            if str(failure) == 'ImageUnavailable':
+                # Only an explicit miss corroborated by a successful daemon query can authorize a build.
+                rows = self.docker('image', 'ls', '--no-trunc', '--format', '{{.ID}}',
+                                   '--filter', 'reference=' + image, code='ImageLookupFailed')
+                require(rows == b'', 'ImageLookupFailed')
+            raise
         try:
             obj = json.loads(fields)
         except ValueError:
-            raise Rejected('ImageLookupFailed')
+            raise Rejected('InvalidImageOutput')
         require(isinstance(obj, dict) and isinstance(obj.get('Config'), dict) and
-                isinstance(obj.get('Id'), str) and re.fullmatch(IMAGE_ID, obj['Id']), 'ImageLookupFailed')
+                isinstance(obj.get('Id'), str) and re.fullmatch(IMAGE_ID, obj['Id']), 'InvalidImageOutput')
         require(not obj['Config'].get('Volumes'), 'ImageDeclaresVolumes')
         return obj['Id']
 
@@ -283,6 +327,8 @@ class Deployment:
         def run(*args):
             code = {'compose': 'ComposeMissing', 'image': 'ImageLookupFailed'}.get(args[0], 'DockerStateUnavailable')
             try:
+                if args[0] == 'image':
+                    return self.local_image(args[-1]), None
                 return self.docker(*args, code=code).decode('utf-8').strip(), None
             except Rejected as failure:
                 if str(failure) in SUDO_ERRORS:
@@ -326,14 +372,16 @@ class Deployment:
         require(re.fullmatch(IMAGE_ID, actual) and (image_id is None or actual == image_id) and
                 container['Config']['Image'] == model['Image'], 'RunningImageMismatch')
         net = container['NetworkSettings']
-        key = f"{model['ContainerPort']}/tcp"
-        binding = net['Ports'].get(key)
-        expected_binding = dict(HostIp=model['HostIP'], HostPort=str(model['Port']))
-        allowed = [expected_binding]
-        if model['HostIP'] == '0.0.0.0':
-            allowed.append(dict(HostIp='::', HostPort=str(model['Port'])))
-        require(binding and expected_binding in binding and all(item in allowed for item in binding) and
-                all(not value or name == key for name, value in net['Ports'].items()) and
+        allowed = set()
+        observed = {(key, item['HostIp'], item['HostPort']) for key, entries in net['Ports'].items() for item in entries or []}
+        for binding in model.get('Bindings', [model]):
+            key = f"{binding['ContainerPort']}/tcp"
+            expected = (key, binding['HostIP'], str(binding['Port']))
+            require(expected in observed, 'RunningConfigurationMismatch')
+            allowed.add(expected)
+            if binding['HostIP'] == '0.0.0.0':
+                allowed.add((key, '::', str(binding['Port'])))
+        require(observed <= allowed and
                 set(net['Networks']) == {self.network} and not container['Mounts'], 'RunningConfigurationMismatch')
         return dict(Container=container['Id'], StartedAt=container['State']['StartedAt'], ImageId=actual)
 
@@ -385,16 +433,120 @@ class Deployment:
             self.sudo_access = 'VERIFIED'
         model = self.config(data, self.request['Image'])
         previous = self.snapshot()
-        if previous['Type'] == 'Update' and previous['Model']['Port'] == model['Port']:
-            require(previous['Model']['HostIP'] == model['HostIP'], 'UpdateAddressChanged')
+        if previous['Type'] == 'Update':
+            addresses = {b['Port']: b['HostIP'] for b in previous['Model']['Bindings']}
+            require(all(addresses.get(b['Port'], b['HostIP']) == b['HostIP'] for b in model['Bindings']),
+                    'UpdateAddressChanged')
         image_status = 'OK'
         try:
             model['ImageId'] = self.local_image(model['Image'])
         except Rejected as failure:
-            if str(failure) not in ('ImageUnavailable', 'ImageLookupFailed', 'ImageDeclaresVolumes'):
+            if str(failure) not in ('ImageUnavailable', 'ImageLookupFailed', 'InvalidImageOutput',
+                                    'ImageAccessDenied', 'ImageDeclaresVolumes'):
                 raise
             image_status = str(failure)
+        require(self.identity() == identity, 'TargetIdentityChanged')
         return dict(Identity=identity, Model=model, Previous=previous, ImageStatus=image_status)
+
+    def build_stage(self):
+        token = self.request['Token']
+        require(re.fullmatch(r'[a-f0-9]{32}', token), 'BuildStageUnavailable')
+        parent = Path('/var/tmp' if self.directory == Path('/tmp') else '/tmp')
+        meta = parent.lstat()
+        require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == 0 and meta.st_mode & stat.S_ISVTX,
+                'BuildStageUnavailable')
+        return parent / ('.devops-quick-build-' + token)
+
+    def verify_build_stage(self, stage):
+        meta = stage.lstat()
+        require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and
+                stat.S_IMODE(meta.st_mode) == 0o700, 'BuildStageUnavailable')
+
+    def prepare_build(self):
+        self.check_previous()
+        try:
+            self.build_stage().mkdir(mode=0o700)
+        except OSError:
+            raise Rejected('BuildStageUnavailable')
+        return {}
+
+    def build_image(self):
+        approved = self.request['Approved']
+        require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
+        image = self.request['Image']
+        require(image == approved['Model']['Image'] and re.fullmatch(IMAGE_REF, image) and '@' not in image,
+                'ImageReferenceMismatch')
+        dockerfile = self.request['Dockerfile']
+        require(dockerfile != '-' and re.fullmatch(r'[A-Za-z0-9_. -]+(?:/[A-Za-z0-9_. -]+)*', dockerfile) and
+                all(part not in ('.', '..') for part in dockerfile.split('/')), 'UnsafeBuildPath')
+        options = []
+        for arg in self.request.get('BuildArgs', []):
+            require(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./+,\-]*', arg), 'InvalidBuildArguments')
+            options.extend(('--build-arg', arg))
+        stage = self.build_stage()
+        result_path = stage / ('build-result-' + self.request['Token'] + '.json')
+        try:
+            self.verify_build_stage(stage)
+            require(not os.path.lexists(result_path), 'BuildStageUnavailable')
+            fd = os.open(stage / 'context.tar.gz', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            raise Rejected('BuildStageUnavailable')
+        with os.fdopen(fd, 'rb') as archive:
+            meta = os.fstat(archive.fileno())
+            require(stat.S_ISREG(meta.st_mode) and meta.st_uid == self.uid and not meta.st_mode & 0o022,
+                    'BuildStageUnavailable')
+            checksum = hashlib.sha256()
+            for chunk in iter(lambda: archive.read(1024 * 1024), b''):
+                checksum.update(chunk)
+            require(checksum.hexdigest() == self.request['ArchiveHash'], 'BuildArchiveMismatch')
+            archive.seek(0)
+            self.check_previous()
+            try:
+                self.local_image(image)
+            except Rejected as failure:
+                if str(failure) != 'ImageUnavailable':
+                    raise
+            else:
+                raise Rejected('ImageStateChanged')
+            require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
+            self.docker('build', '--quiet', '--metadata-file', str(result_path), '--tag', image, '--file', dockerfile,
+                        *options, '-', code='ImageBuildFailed', stdin=archive, seconds=600)
+        try:
+            fd = os.open(result_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as result:
+                meta = os.fstat(result.fileno())
+                require(stat.S_ISREG(meta.st_mode) and meta.st_uid == (0 if self.sudo_socket else self.uid) and
+                        not meta.st_mode & 0o022 and meta.st_size <= MAX_FILE, 'InvalidBuildOutput')
+                metadata = json.loads(result.read(MAX_FILE + 1))
+        except (OSError, ValueError):
+            raise Rejected('InvalidBuildOutput')
+        require(isinstance(metadata, dict), 'InvalidBuildOutput')
+        # The classic image store uses the config digest. The containerd store can use the manifest digest.
+        digests = [metadata[key] for key in ('containerimage.config.digest', 'containerimage.digest') if key in metadata]
+        require(digests and all(isinstance(value, str) and re.fullmatch(IMAGE_ID, value) for value in digests),
+                'InvalidBuildOutput')
+        return dict(BuildDigests=digests)
+
+    def verify_image(self):
+        identity = self.request['Approved']['Identity']
+        require(self.identity() == identity, 'TargetIdentityChanged')
+        image_id = self.local_image(self.request['Image'])
+        digests = self.request['BuildDigests']
+        require(isinstance(digests, list) and 1 <= len(digests) <= 2 and image_id in digests, 'BuiltImageMismatch')
+        require(self.identity() == identity, 'TargetIdentityChanged')
+        return dict(ImageId=image_id)
+
+    def cleanup_build(self):
+        require(self.uid == self.request['Approved']['Identity']['Uid'], 'BuildCleanupUnverified')
+        try:
+            stage = self.build_stage()
+            self.verify_build_stage(stage)
+            (stage / 'context.tar.gz').unlink(missing_ok=True)
+            (stage / ('build-result-' + self.request['Token'] + '.json')).unlink(missing_ok=True)
+            stage.rmdir()
+        except (OSError, Rejected):
+            raise Rejected('BuildCleanupUnverified')
+        return {}
 
     def check_previous(self, ignore_stage=False):
         approved = self.request['Approved']
@@ -434,13 +586,17 @@ class Deployment:
                 raise Rejected('StagedFileUnavailable')
             require(digest(data) == approved['Model']['FileHash'], 'StagedContentMismatch')
             model = self.config(data, self.request['Image'])
+            old = previous.get('Model', {})
+            old_ports = {b['Port'] for b in old.get('Bindings', [old])} if old else set()
+            for binding in model.get('Bindings', [model]):
+                if binding['Port'] not in old_ports:
+                    self.check_free_port(binding['Port'])
+            require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
             model['ImageId'] = self.local_image(model['Image'])
             changed = sorted(key for key in model if model[key] != approved['Model'].get(key))
             if changed:
                 code = 'StagedImageChanged' if changed == ['ImageId'] else 'EffectivePlanChanged'
                 raise Rejected(code, changed)
-            if previous['Type'] == 'First' or previous['Model']['Port'] != model['Port']:
-                self.check_free_port(model['Port'])
             if previous['Type'] == 'First':
                 os.link(self.staged, self.active, follow_symlinks=False)
             else:
@@ -565,7 +721,7 @@ def session_client(request):
         return dict(Status='SudoSessionLost', Published=None)
 
 
-def confirm_on_terminal():
+def read_terminal(prompts):
     import termios
 
     try:
@@ -576,25 +732,56 @@ def confirm_on_terminal():
             mode[3] |= termios.ICANON | termios.ECHO
             termios.tcsetattr(fd, termios.TCSAFLUSH, mode)
             try:
-                terminal.write(b'Approve the displayed Quick Deploy and its remote writes? [y/n] ')
-                if not select.select([terminal], [], [], 90)[0]:
-                    terminal.write(b'\n')
-                    return dict(Status='ConfirmationTimedOut', Published=False)
-                reply = terminal.readline(32)
-                approved = reply.endswith(b'\n') and reply.strip().lower() in (b'y', b'yes')
-                return dict(Status='OK', Published=False, Approved=approved)
+                replies = []
+                for prompt, limit in prompts:
+                    terminal.write(prompt)
+                    if not select.select([terminal], [], [], 90)[0]:
+                        terminal.write(b'\n')
+                        raise Rejected('ConfirmationTimedOut')
+                    reply = terminal.readline(limit)
+                    if not reply.endswith(b'\n') and len(prompts) > 1:
+                        raise Rejected('InvalidBuildArguments')
+                    replies.append(reply.strip() if reply.endswith(b'\n') else b'')
+                    if not replies[-1] and len(replies) == 1:
+                        break
+                return replies
             finally:
                 termios.tcsetattr(fd, termios.TCSAFLUSH, original)
     except (OSError, termios.error):
-        return dict(Status='SudoTerminalUnavailable', Published=False)
+        raise Rejected('SudoTerminalUnavailable')
     except KeyboardInterrupt:
-        return dict(Status='OperatorCancelled', Published=False)
+        raise Rejected('OperatorCancelled')
+
+
+def confirm_on_terminal():
+    try:
+        reply, = read_terminal([(b'Approve the displayed Quick Deploy and its remote writes? [y/n] ', 32)])
+        return dict(Status='OK', Published=False, Approved=reply.lower() in (b'y', b'yes'))
+    except Rejected as failure:
+        return dict(Status=str(failure), Published=False)
+
+
+def build_inputs_on_terminal():
+    try:
+        replies = read_terminal([
+            (b'Image absent. Local Windows build-context directory (Enter to cancel): ', 4096),
+            (b'Relative Dockerfile (Enter for Dockerfile): ', 1024),
+            (b'Non-secret NAME=value build arguments separated by spaces (Enter for none): ', 1026),
+        ])
+        require(len(replies) == 3, 'OperatorCancelled')
+        context, dockerfile, args = [reply.decode('utf-8') for reply in replies]
+        return dict(Status='OK', Published=False, BuildContext=context, Dockerfile=dockerfile or 'Dockerfile', BuildArgs=args)
+    except Rejected as failure:
+        return dict(Status=str(failure), Published=False)
+    except UnicodeError:
+        return dict(Status='InvalidBuildArguments', Published=False)
 
 
 def serve_session(baseline):
     address = session_address(baseline['Session'])
     fixed = ('Session', 'Token', 'Directory', 'Project', 'Service', 'Image', 'ExpectedUid', 'SudoSocket')
-    actions = ('inspect', 'preflight', 'confirm', 'prepare', 'apply', 'verify', 'observe', 'close')
+    actions = ('inspect', 'preflight', 'confirm', 'build_inputs', 'prepare_build', 'build_image', 'verify_image',
+               'prepare', 'apply', 'verify', 'observe', 'close')
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(address)
         listener.listen(1)
@@ -614,6 +801,8 @@ def serve_session(baseline):
                                 'SudoSessionLost')
                         if request['Action'] == 'confirm':
                             result = confirm_on_terminal()
+                        elif request['Action'] == 'build_inputs':
+                            result = build_inputs_on_terminal()
                         elif request['Action'] == 'close':
                             result = dict(Status='OK', Published=False)
                         else:
@@ -646,6 +835,8 @@ def main(request):
     if request.get('Session'):
         return session_client(request)
     require(not request.get('SudoSocket'), 'SudoSessionLost')
+    require(request['Action'] in ('inspect', 'prepare_build', 'build_image', 'verify_image', 'cleanup_build',
+                                 'prepare', 'apply', 'verify', 'observe', 'cleanup'), 'InvalidRequest')
     return execute(request, sys.stdin.buffer)
 
 

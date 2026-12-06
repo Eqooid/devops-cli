@@ -6,9 +6,9 @@ enter a deployment configuration. Choose **Use Saved Profile** to start from
 previously saved deployment inputs. Use the same target directory, project
 name, and service name for the initial deployment and updates. An update that
 reuses the current host port keeps the current published IPv4 address. A
-different port must be free. The selected account needs ordinary access to the local Docker socket
-and existing Docker Compose tooling. Load the intended prebuilt image into that
-daemon in advance.
+different port must be free. The selected account needs access to the local Docker
+socket and Docker Compose tooling. Quick Deploy reuses a verified cached image
+or offers to upload a local context and build a missing tag on Ubuntu.
 
 ## Save and reuse deployment profiles
 
@@ -26,7 +26,11 @@ unavailable. The resolved inputs go through the same readiness checks and
 deployment confirmation as manually entered inputs.
 
 Use **16 → Deployment Management → 4 → Manage Deployment Profiles** to list,
-view, edit, or delete profiles. Edits require explicit save confirmation.
+view, edit, or delete profiles. **Edit Profile** can add or replace the local
+context, Dockerfile and build arguments. Press Enter to keep a saved value.
+Type `-` at the context prompt to remove the build settings, or at the
+arguments prompt to clear the saved arguments. Edits require explicit save
+confirmation. One-run overrides only persist if you choose to save them.
 Deletion shows the profile and its target before asking for confirmation.
 Deletion removes the local profile record only.
 
@@ -36,12 +40,27 @@ local Compose path so the profile works from other directories after restarting
 the CLI. It stores deployment inputs such as the expected version response
 body. Use a response that contains no secrets. SSH and sudo passwords, SSH
 passphrases, registry credentials, environment file contents, and deployment
-results are excluded from the profile format.
+results are excluded from the profile format. Saved build inputs contain
+only the absolute context path, relative Dockerfile and optional non-secret
+arguments. Earlier profiles work without these fields.
 
 ## Prepare the Compose file
 
-Use a UTF-8 file up to 64 KiB with one service and one fixed IPv4 TCP port
-mapping. Use `127.0.0.1` for a loopback-only binding or `0.0.0.0` for all IPv4
+On Windows, install Python 3.11 or later, PyYAML (`python -m pip install PyYAML`)
+and the Docker Compose v2 client. Folder discovery and `docker compose config`
+run locally and work with the Windows Docker daemon stopped.
+
+At **Local Compose project folder or file**, paste a Windows path. Spaces and
+matching surrounding quotes are supported. Folder discovery checks the
+immediate directory for standard, versioned and custom YAML entry files.
+Choose the exact file in the selector when several appear. A single file is
+used for each run. Automatic override merging and implicit `.env` loading
+are disabled. You can enter an explicit path to a custom file in a subfolder.
+Saving a profile records the resolved filename.
+
+Use a UTF-8 file up to 64 KiB with one service and fixed IPv4 TCP port
+mappings. Choose the published port for HTTP verification when the service
+has several. Use `127.0.0.1` for a loopback-only binding or `0.0.0.0` for all IPv4
 interfaces. Supply a repository with an explicit tag other than `latest`, or a
 repository and SHA-256 digest. Quick Deploy verifies the exact local image ID.
 
@@ -53,19 +72,58 @@ services:
       - "127.0.0.1:${HTTP_PORT:-8080}:8080"
 ```
 
-The supported file format uses two-space block indentation, short port syntax,
-and optional `name`, `restart`, `pull_policy: never`, or an `environment`
-mapping of plain or simply quoted scalar values. Compose resolves interpolation using a reduced shell
-environment and defaults in the file. Quick Deploy disables `.env` loading.
-Choose a self-contained stateless image with no declared `VOLUME` and an
-entrypoint that starts the HTTP service. Auxiliary files, database migrations,
-mounts, custom networks, external Compose resources, builds, and pulls are
-outside this strategy.
+Quick Deploy reads the service, image, port bindings, and compatible build
+settings from the effective Compose configuration. Short and mapping forms
+of `build` are supported. The context must be within the selected file's
+directory, and the Dockerfile must be within that context. For build-only
+services, enter an explicit release tag. The runtime configuration contains
+that same tag. The remote build remains subject to image inspection and approval.
+
+The service can specify a command, entrypoint, working directory, restart
+policy, inline non-secret environment, healthcheck and `pull_policy: never`.
+A simple HTTP curl or wget healthcheck can suggest a path on the selected port.
+A saved health path takes precedence. Supply a health path if it cannot be
+inferred. Enter the expected response yourself for an optional version probe.
+
+Use file-local interpolation defaults for required values. Quick Deploy
+identifies unresolved variables and unsupported settings before approval.
+Use a self-contained stateless image without a declared `VOLUME`. Runtime
+mounts, env files, includes, YAML aliases, custom networks, external resources
+and multi-service stacks are outside this workflow. A service that mounts
+its application source must package that source in its image for deployment.
+
+## Build an image on Ubuntu
+
+The build uses Docker Buildx on the verified Ubuntu Docker daemon. A cached
+image needs no build settings. A missing image must have an explicit tag.
+A failed SSH, sudo or Docker lookup blocks the run.
+
+When a tag is confirmed missing and no build settings are configured, Quick Deploy
+looks for `Dockerfile` beside the selected Compose file. If found, it uses that
+folder as the build context and displays it for deployment approval. Otherwise,
+supply a local context directory and the
+Dockerfile path relative to it, such as `Dockerfile` or `docker/demo.Dockerfile`.
+Enter optional non-secret `NAME=value` arguments separated by spaces, such as
+`APP_VERSION=v2`. Use a context containing only files meant for the build.
+Exclude credentials and local metadata with `.dockerignore`. A
+Dockerfile-specific ignore file such as `docker/demo.Dockerfile.dockerignore`
+takes precedence. Keep the selected Dockerfile included. Excluded paths stay
+on Windows. [Docker build context reference](https://docs.docker.com/build/concepts/context/)
+
+The plan displays **PENDING BUILD**. After approval, Quick Deploy compares the
+Ubuntu builder's result digests with the requested tag and pins the exact image
+ID returned by the daemon. The same
+deployment confirmation covers the upload, build, backup and Compose update.
+Quick Deploy uses private staging outside the deployment directory and reports
+unconfirmed cleanup. If preparation fails, the active Compose file and
+running service are untouched. A completed build can leave its image in the
+cache if a later deployment step fails.
 
 ## Run the deployment
 
-1. Enter the local Compose path, canonical Ubuntu directory, project, service,
-   intended image reference, and health path such as `/health`. The Ubuntu
+1. Select the local Compose file or folder, confirm the stable project name
+   and canonical Ubuntu directory, and review the inferred service and image.
+   Choose the probe port if prompted and enter or confirm the health path. The Ubuntu
    directory must be canonical and contain no commas. It must be absent or
    empty for a first deployment. Updates
    require a deploy-user-owned directory containing `compose.yaml` and a
@@ -75,8 +133,13 @@ outside this strategy.
    response body. For the demo, enter the version path on both runs. Keep
    credentials out of probe paths. Paths support plain `/`-separated segments
    without query parameters.
-3. Review the readiness findings, current and intended image, binding, file
-   destination, private staging path, and backup plan before entering `y`.
+3. Review the readiness findings, target, project, service, intended image
+   and image action, binding, destination, private staging path, and backup
+   plan before entering `y`. For a build, review the context, Dockerfile and
+   arguments. Quick Deploy publishes a self-contained Compose document
+   rendered from the selected file. Update detection uses the existing remote
+   project and running service. The backup must match the previous active
+   file's SHA-256 digest. Changes to reviewed inputs require a fresh review.
    Choosing `n` or returning from server selection ends the action before any
    deployment writes. On updates, the verified backup ID identifies the
    snapshot of the previous `compose.yaml` in Backup Management.
@@ -119,11 +182,15 @@ See the [T25 task and live acceptance steps](../T25-QUICK-DEPLOY.md).
    with expected response `v1`.
 2. Close and reopen the CLI, then choose **Use Saved Profile** and select
    `quick-deploy-demo`.
-3. Change only the local Compose file to `compose-v2.yaml`, the image to
-   `quick-deploy-demo:v2`, and the expected version response to `v2`. Have the
-   v2 image in the target Docker daemon before the run.
-4. Confirm the displayed **Update**. Verify that Quick Deploy reports a
-   verified backup and passing `/health` and `/version` checks.
+3. Select `compose-v2.yaml` from the demo folder. Verify the inferred image
+   `quick-deploy-demo:v2` and enter the expected version response `v2`. For the
+   build path, start with healthy v1 at `/home/vboxuser/quick-deploy-demo`
+   and the v2 tag absent. Select the local demo directory, its `Dockerfile`
+   and `APP_VERSION=v2`.
+4. Confirm the displayed **Update** with **PENDING BUILD**. Check that the CLI
+   uploads the filtered context, builds and independently verifies the image,
+   creates and verifies the required backup, updates service `demo` and
+   reports passing `/health` and `/version` checks with version `v2`.
 5. Skip saving, then use **Manage Deployment Profiles → View Profile** to
    check that the v1 inputs are still saved. Use **Edit Profile** to save an
    explicit change and reopen the profile to verify it persisted.

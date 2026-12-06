@@ -1,4 +1,6 @@
 import contextlib
+import base64
+import gzip
 import copy
 import importlib.util
 import io
@@ -8,8 +10,10 @@ from pathlib import Path
 import select
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -23,6 +27,9 @@ spec.loader.exec_module(worker)
 docker_spec = importlib.util.spec_from_file_location('docker_diagnostics', worker_file.parent.parent / 'Docker' / 'RemoteDocker.py')
 worker.docker_diagnostics = importlib.util.module_from_spec(docker_spec)
 docker_spec.loader.exec_module(worker.docker_diagnostics)
+packer_spec = importlib.util.spec_from_file_location('pack_context', worker_file.with_name('PackQuickDeployContext.py'))
+packer = importlib.util.module_from_spec(packer_spec)
+packer_spec.loader.exec_module(packer)
 SOURCE = b'''services:
   web:
     image: fixture/demo:${VERSION:-v1}
@@ -39,6 +46,58 @@ IMAGE_ID = 'sha256:' + 'a' * 64
 
 
 class QuickDeployTests(unittest.TestCase):
+    def test_archive_preserves_nested_context_and_applies_dockerfile_specific_ignore_rules(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'context'
+            (root / 'docker').mkdir(parents=True)
+            (root / 'assets' / 'deep').mkdir(parents=True)
+            files = {
+                'docker/demo.Dockerfile': 'FROM scratch\nCOPY assets /',
+                '.dockerignore': 'assets\n',
+                'docker/demo.Dockerfile.dockerignore': '\ufeff# comment\n/assets/\n!assets/deep/keep.txt\n'
+                                                     '**.secret\n**/cache?.log\n[ab].tmp\n'
+                                                     '.dockerignore\ndocker/demo.Dockerfile.dockerignore\n',
+                'assets/deep/keep.txt': 'keep',
+                'assets/deep/no.txt': 'ignored',
+                'credentials.secret': 'private',
+                'docker/cache1.log': 'ignored',
+                'a.tmp': 'ignored',
+                'default.conf': 'include me',
+            }
+            for name, content in files.items():
+                (root / name).write_text(content, encoding='utf-8')
+            fractional_time = 1700000000123456700
+            os.utime(root / 'default.conf', ns=(fractional_time, fractional_time))
+            output = root.parent / 'context.tar.gz'
+            first = packer.pack(root, 'docker/demo.Dockerfile', output)
+            self.assertEqual(output.read_bytes()[:3], b'\x1f\x8b\x08')
+            with gzip.open(output, 'rb') as raw_tar:
+                self.assertEqual(raw_tar.read(512)[156:157], b'x')
+            with tarfile.open(output) as archive:
+                self.assertEqual({entry.name for entry in archive if entry.isfile()},
+                                 {'docker/demo.Dockerfile', 'assets/deep/keep.txt', 'default.conf'})
+            self.assertEqual(first, packer.pack(root, 'docker/demo.Dockerfile', output))
+            (root / 'default.conf').write_text('changed', encoding='utf-8')
+            self.assertNotEqual(first, packer.pack(root, 'docker/demo.Dockerfile', output))
+
+    def test_archive_rejects_excluded_dockerfile_and_included_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'context'
+            root.mkdir()
+            (root / 'Dockerfile').write_text('FROM scratch', encoding='utf-8')
+            (root / '.env').write_text('private', encoding='utf-8')
+            ignore = root / '.dockerignore'
+            output = root.parent / 'context.tar.gz'
+            for rules, code in [('Dockerfile', 'DockerfileExcluded'), ('', 'ContextCredentialFile'),
+                                ('[invalid', 'InvalidDockerignore')]:
+                ignore.write_text(rules, encoding='utf-8')
+                with self.subTest(code=code), self.assertRaisesRegex(packer.InvalidContext, code):
+                    packer.pack(root, 'Dockerfile', output)
+            ignore.write_text('.env', encoding='utf-8')
+            packer.pack(root, 'Dockerfile', output)
+            with tarfile.open(output) as archive:
+                self.assertNotIn('.env', archive.getnames())
+
     def test_source_blocks_paths_and_links_before_compose(self):
         worker.validate_source(SOURCE.replace(b'\n', b'\r\n'))
         for addition in (b'include: /tmp/ext.yaml', b'    volumes:', b'    env_file: /tmp/env',
@@ -130,12 +189,15 @@ class QuickDeployTests(unittest.TestCase):
             new = SOURCE.replace(b':-v1', b':-v2')
             model = dict(Image='fixture/demo:v2', FileHash=worker.digest(new), ImageId=IMAGE_ID, Port=8080)
             previous = dict(Type='Update', Model=dict(FileHash=worker.digest(old), Port=8080)) if update else dict(Type='First')
-            deploy.request['Approved'] = dict(Model=model, Previous=previous)
+            identity = dict(Uid=1000, Daemon='fixture')
+            deploy.request['Approved'] = dict(Model=model, Previous=previous, Identity=identity)
             deploy.staged.write_bytes(b'changed after approval')
             with patch.multiple(deploy, lock=lambda: contextlib.nullcontext(), check_previous=lambda **_: None,
                                 config=lambda *_: dict(model), file_bytes=Path.read_bytes,
-                                local_image=lambda _: IMAGE_ID, check_free_port=lambda _: None), patch.object(deploy, 'compose') as compose:
+                                local_image=lambda _: IMAGE_ID, check_free_port=lambda _: None,
+                                identity=lambda: identity), patch.object(deploy, 'compose') as compose:
                 if update:
+                    payload.write_bytes(new)
                     with self.assertRaisesRegex(worker.Rejected, 'BackupContentMismatch'):
                         deploy.apply()
                     self.assertEqual(deploy.active.read_bytes(), old)
@@ -161,6 +223,32 @@ class QuickDeployTests(unittest.TestCase):
 
     def test_update_requires_matching_backup(self):
         self.verify_publication(True)
+
+    def test_snapshot_classifies_running_v1_from_active_remote_file(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(os, 'geteuid', return_value=1000, create=True):
+            deploy = worker.Deployment(dict(Directory=directory, Project='stable', Service='gateway', Token='fixture'))
+            old = SOURCE.replace(b'web:', b'gateway:')
+            deploy.active.write_bytes(old)
+            model = {'Image': 'fixture/demo:v1', 'FileHash': worker.digest(old)}
+            outputs = [b'', b'stable_default\n', b'stable_default\n',
+                       b'{"com.docker.compose.project":"stable","com.docker.compose.network":"default"}']
+            with patch.object(deploy, 'directory_checks'), patch.object(deploy, 'container', return_value={'Id': 'existing'}), \
+                    patch.object(deploy, 'docker', side_effect=outputs), patch.object(deploy, 'file_bytes', Path.read_bytes), \
+                    patch.object(deploy, 'config', return_value=model) as config, \
+                    patch.object(deploy, 'running', return_value={'ImageId': IMAGE_ID}):
+                previous = deploy.snapshot()
+            self.assertEqual(previous['Type'], 'Update')
+            self.assertEqual(previous['Model'], model)
+            config.assert_called_once_with(old)
+
+    def test_multiple_ports_preserve_entire_model_and_select_probe(self):
+        model = copy.deepcopy(MODEL)
+        model['services']['web']['ports'].append({'published': '9090', 'target': 90})
+        selected = worker.validate_model(model, 'demo', 'web', probe_port='9090')
+        self.assertEqual(selected['ContainerPort'], 90)
+        self.assertEqual([item['Port'] for item in selected['Bindings']], [8080, 9090])
+        with self.assertRaisesRegex(worker.Rejected, 'UnsupportedPortBinding'):
+            worker.validate_model(model, 'demo', 'web', probe_port='1234')
 
     def test_sudo_apply_passes_validated_bytes_without_reopening_active_file(self):
         self.verify_publication(True, sudo=True)
@@ -206,7 +294,9 @@ class QuickDeployTests(unittest.TestCase):
             deploy = worker.Deployment(dict(Directory='/tmp/quick', Project='demo', Service='web', Token='test',
                                             SudoSocket=fingerprint))
         cases = (
-            (b'Error response from daemon: No such image: fixture/demo:v2', 'ImageUnavailable'),
+            (b'Error response from daemon: No such image: fixture/demo:v2', 'ImageLookupFailed'),
+            (b'Error: failed lookup, no such image: fixture/demo:v2', 'ImageLookupFailed'),
+            (b'Error response from daemon: authorization denied', 'ImageAccessDenied'),
             (b'sudo: a password is required', 'SudoAuthenticationRequired'),
             (b'Error response from daemon: failed to read metadata', 'ImageLookupFailed'),
             (b'sudo: unable to execute /usr/bin/docker: No such file or directory', 'SudoCommandFailed'),
@@ -214,6 +304,19 @@ class QuickDeployTests(unittest.TestCase):
         with patch.object(worker.docker_diagnostics, 'socket_identity', return_value=fingerprint), patch.object(
                 worker.subprocess, 'Popen') as popen:
             process = popen.return_value.__enter__.return_value
+            records = iter([
+                (1, b'\n', b'Error response from daemon: No such image: fixture/demo:v2'),
+                (0, b'', b''),
+            ])
+
+            def cache_miss(*_, **__):
+                process.returncode, stdout, stderr = next(records)
+                return stdout, stderr
+
+            process.communicate.side_effect = cache_miss
+            with self.assertRaisesRegex(worker.Rejected, '^ImageUnavailable$'):
+                deploy.local_image('fixture/demo:v2')
+            process.communicate.side_effect = None
             process.returncode = 1
             for diagnostic, reason in cases:
                 with self.subTest(reason=reason), self.assertRaisesRegex(worker.Rejected, f'^{reason}$'):
@@ -221,11 +324,74 @@ class QuickDeployTests(unittest.TestCase):
                     deploy.local_image('fixture/demo:v2')
             process.returncode = 0
             for output in (b'', b'null', b'{}', b'\xff'):
-                with self.subTest(output=output), self.assertRaisesRegex(worker.Rejected, '^ImageLookupFailed$'):
+                with self.subTest(output=output), self.assertRaisesRegex(worker.Rejected, '^InvalidImageOutput$'):
                     process.communicate.return_value = (output, b'')
                     deploy.local_image('fixture/demo:v2')
             self.assertEqual(popen.call_args.args[0][1], '-n')
             self.assertEqual(popen.call_args.args[0][-1], 'fixture/demo:v2')
+
+    def test_absence_requires_a_successful_empty_listing_after_an_explicit_miss(self):
+        image = 'fixture/demo:v2'
+        with patch.object(os, 'geteuid', return_value=1000, create=True):
+            deploy = worker.Deployment(dict(Directory='/tmp/quick', Project='demo', Service='web', Token='test'))
+        for listing, expected in ((b'', 'ImageUnavailable'), (IMAGE_ID.encode(), 'ImageLookupFailed'),
+                                  (worker.Rejected('ImageAccessDenied'), 'ImageAccessDenied')):
+            with self.subTest(expected=expected), patch.object(
+                    deploy, 'docker', side_effect=[worker.Rejected('ImageUnavailable'), listing]) as docker:
+                with self.assertRaisesRegex(worker.Rejected, '^' + expected + '$'):
+                    deploy.local_image(image)
+                self.assertEqual(docker.call_args.args[-2:], ('--filter', 'reference=' + image))
+
+    def test_build_streams_only_the_approved_archive_and_verifies_the_reported_id(self):
+        with tempfile.TemporaryDirectory() as directory:
+            stage = Path(directory)
+            archive = stage / 'context.tar.gz'
+            result = stage / 'build-result-fixture.json'
+            archive.write_bytes(b'tar fixture')
+            uid = archive.stat().st_uid
+            identity = dict(Uid=uid, Daemon='pinned')
+            image = 'fixture/demo:v2'
+            request = dict(Directory='/srv/demo', Project='demo', Service='web', Token='fixture', Image=image,
+                           Approved=dict(Identity=identity, Model=dict(Image=image)), Dockerfile='docker/App.Dockerfile',
+                           BuildArgs=['APP_VERSION=v2'], ArchiveHash=worker.digest(archive.read_bytes()))
+            with patch.object(os, 'geteuid', return_value=uid, create=True):
+                deploy = worker.Deployment(request)
+
+            def build(*args, stdin, **_):
+                self.assertEqual(args, ('build', '--quiet', '--metadata-file', str(result), '--tag', image, '--file',
+                                        'docker/App.Dockerfile', '--build-arg', 'APP_VERSION=v2', '-'))
+                self.assertEqual(stdin.read(), b'tar fixture')
+                result.write_text(json.dumps({'containerimage.config.digest': IMAGE_ID,
+                                              'containerimage.digest': manifest_id}), encoding='utf-8')
+                return IMAGE_ID.encode() + b'\n'
+
+            manifest_id = 'sha256:' + 'b' * 64
+            fstat = os.fstat
+
+            def archive_stat(fd):
+                meta = fstat(fd)
+                return SimpleNamespace(st_uid=meta.st_uid, st_mode=meta.st_mode & ~0o022, st_size=meta.st_size)
+
+            with patch.multiple(os, O_NOFOLLOW=getattr(os, 'O_NOFOLLOW', 0),
+                                O_NONBLOCK=getattr(os, 'O_NONBLOCK', 0), fstat=archive_stat, create=True), patch.multiple(
+                    deploy, identity=lambda: identity, build_stage=lambda: stage, verify_build_stage=lambda _: None,
+                    check_previous=lambda: None), \
+                    patch.object(deploy, 'local_image', side_effect=worker.Rejected('ImageUnavailable')), \
+                    patch.object(deploy, 'docker', side_effect=build) as docker:
+                self.assertEqual(deploy.build_image(), dict(BuildDigests=[IMAGE_ID, manifest_id]))
+                result.unlink()
+                archive.write_bytes(b'changed archive')
+                with self.assertRaisesRegex(worker.Rejected, '^BuildArchiveMismatch$'):
+                    deploy.build_image()
+                docker.assert_called_once()
+            request['BuildDigests'] = [IMAGE_ID, manifest_id]
+            with patch.object(deploy, 'identity', return_value=identity), patch.object(deploy, 'local_image') as lookup:
+                for expected in request['BuildDigests']:
+                    lookup.return_value = expected
+                    self.assertEqual(deploy.verify_image(), dict(ImageId=expected))
+                lookup.return_value = 'sha256:' + 'c' * 64
+                with self.assertRaisesRegex(worker.Rejected, '^BuiltImageMismatch$'):
+                    deploy.verify_image()
 
     def test_interrupt_during_sudo_returns_cancellation_without_a_traceback(self):
         request = dict(Action='inspect', Directory='/tmp/quick', Project='demo', Service='web', Token='test',
@@ -276,8 +442,9 @@ class QuickDeployTests(unittest.TestCase):
                        SudoSocket='f' * 64, ExpectedDaemon='pinned', Image=image)
         with patch.object(os, 'geteuid', return_value=1000, create=True):
             deploy = worker.Deployment(request)
+        inspection = json.dumps(dict(Id=IMAGE_ID, Config={})).encode()
         with patch.object(deploy, 'docker', side_effect=[b'pinned', b'docker', b'compose', b'version',
-                                                         IMAGE_ID.encode(), b'pinned']) as docker:
+                                                         inspection, b'pinned']) as docker:
             findings = deploy.preflight()['Checks']
             self.assertEqual([item['Check'] for item in findings], ['DockerCli', 'Compose', 'Daemon', 'ImageCache'])
             self.assertTrue(all(item['Status'] == 'OK' for item in findings))
@@ -391,6 +558,27 @@ serve(json.loads(sys.argv[2]))
             effective = json.loads(config('-', '--format', 'json'))
             self.assertEqual(worker.validate_model(effective, 'demo', 'web', 'fixture/demo:v1')['Port'], 8080)
             self.assertEqual(config('-', '--hash', 'web'), config(str(root / 'compose.yaml'), '--hash', 'web'))
+
+    @unittest.skipUnless(os.name == 'nt' and os.getenv('DEVOPS_T25_COMPOSE'), 'requires Windows Compose discovery')
+    def test_rendered_runtime_preserves_compose_hash_and_literal_dollars(self):
+        spec = importlib.util.spec_from_file_location('reader', worker_file.with_name('ResolveQuickDeployCompose.py'))
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'custom.yaml'
+            path.write_bytes(SOURCE.replace(b'MODE: fixture', b'MODE: "$$HOME"'))
+            resolved = reader.resolve(path, 'stable')
+            runtime = base64.b64decode(resolved['Runtime'])
+            worker.validate_source(runtime)
+            rendered = root / 'published.yaml'
+            rendered.write_bytes(runtime)
+            empty = root / 'empty.env'
+            empty.touch()
+            common = ['docker', 'compose', '--env-file', str(empty), '-p', 'stable', '-f']
+            hashes = [subprocess.run(common + [str(file), 'config', '--hash', 'web'], check=True, capture_output=True,
+                                     env=dict(os.environ, DOCKER_CONFIG=directory), timeout=10).stdout for file in (path, rendered)]
+            self.assertEqual(*hashes)
 
 
 if __name__ == '__main__':

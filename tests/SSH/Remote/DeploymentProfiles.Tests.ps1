@@ -6,7 +6,7 @@ Describe 'Deployment profile storage and management' {
         $script:storePath = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).json"
         Mock Get-DeploymentProfileStorePath { $script:storePath }
         $script:compose = Join-Path $TestDrive 'compose.yaml'
-        [IO.File]::WriteAllText($script:compose, 'fixture')
+        [IO.File]::WriteAllText($script:compose, "services:`n  web:`n    image: fixture/demo:v2`n    ports: ['8080:80']")
         $script:plan = @{
             ComposeFile = './compose.yaml'; TargetDirectory = '/srv/demo'; Project = 'demo'; Service = 'web'
             Image = 'fixture/demo:v1'; HealthPath = '/health'; Password = 'private'; StagingPath = 'runtime'
@@ -39,6 +39,26 @@ Describe 'Deployment profile storage and management' {
         Write-DeploymentProfileStore $snapshot $rename
         { Write-DeploymentProfileStore $snapshot -DeleteId $script:record.Id } | Should Throw 'changed in another session'
         (Read-DeploymentProfileStore).Profiles[0].Name | Should Be 'renamed'
+    }
+
+    It 'canonicalizes build settings and rejects credential-bearing arguments before saving' {
+        $plan = @{} + $script:record.Plan
+        $context = Split-Path -Parent $script:compose
+        $plan.BuildContext = $context
+        $plan.Dockerfile = 'docker\app.Dockerfile'
+        $plan.BuildArgs = 'APP_VERSION=v2  RELEASE=stable'
+        $record = New-DeploymentProfileRecord $script:record.Id 'Demo' 'old-alias' $plan
+        Write-DeploymentProfileStore (Read-DeploymentProfileStore) $record
+        $saved = (Read-DeploymentProfileStore).Profiles[0].Plan
+        $saved.BuildContext | Should Be $context
+        $saved.Dockerfile | Should Be 'docker/app.Dockerfile'
+        $saved.BuildArgs | Should Be 'APP_VERSION=v2 RELEASE=stable'
+        $plan.BuildArgs = 'API_TOKEN=private'
+        { New-DeploymentProfileRecord $script:record.Id 'Demo' 'old-alias' $plan } | Should Throw 'non-secret'
+        $plan.BuildArgs = 'APP_VERSION=v2'
+        $plan.Dockerfile = '../Dockerfile'
+        { New-DeploymentProfileRecord $script:record.Id 'Demo' 'old-alias' $plan } | Should Throw 'within the context'
+        (Read-DeploymentProfileStore).Raw | Should Not Match 'API_TOKEN|private'
     }
 
     It 'preserves malformed and unsupported files and reports their paths' {
@@ -89,15 +109,18 @@ Describe 'Deployment profile storage and management' {
             switch -Wildcard ($Prompt) {
                 'Choose a different SSH host alias*' { 'y' }
                 'Profile name*' { '' }
-                'Prebuilt Docker*' { 'fixture/demo:v2' }
+                'Docker image*' { 'fixture/demo:v2' }
                 'HTTP version path*' { '-' }
+                'Local Windows build context*' { Split-Path -Parent $script:compose }
+                'Non-secret NAME=value build arguments*' { 'APP_VERSION=v2' }
                 'Save changes*' { 'y' }
                 'Delete local profile*' {
                     $script:deletions++
                     $saved = (Read-DeploymentProfileStore).Profiles[0]
                     if ($saved.Id -ne $script:record.Id -or $saved.HostAlias -ne 'selected' -or
                         $saved.Plan.Image -ne 'fixture/demo:v2' -or $saved.Plan.Contains('VersionPath') -or
-                        $saved.Plan.Contains('ExpectedVersion')) {
+                        $saved.Plan.Contains('ExpectedVersion') -or $saved.Plan.BuildContext -ne (Split-Path -Parent $script:compose) -or
+                        $saved.Plan.Dockerfile -cne 'Dockerfile' -or $saved.Plan.BuildArgs -cne 'APP_VERSION=v2') {
                         throw 'Edited inputs were not persisted under the original ID.'
                     }
                     if ($script:deletions -eq 1) { 'n' } else { 'y' }

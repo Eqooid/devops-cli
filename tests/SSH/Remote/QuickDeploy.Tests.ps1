@@ -4,7 +4,8 @@ $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot
 Describe 'Quick Deploy orchestration' {
     BeforeEach {
         $path = Join-Path $TestDrive 'candidate.yaml'
-        [IO.File]::WriteAllText($path, 'fixture bytes')
+        $script:v1Compose = "services:`n  web:`n    image: fixture/demo:v1`n    ports: ['127.0.0.1:8080:80']"
+        [IO.File]::WriteAllText($path, $script:v1Compose)
         $script:quickPlan = @{
             ComposeFile = $path; TargetDirectory = '/srv/fixture'; Project = 'app'; Service = 'web'
             Image = 'fixture/demo:v2'; HealthPath = '/health'; VersionPath = '/version'; ExpectedVersion = 'fixture-private-response'
@@ -25,6 +26,16 @@ Describe 'Quick Deploy orchestration' {
         $script:terminalResult = $null
         $script:terminalApproved = $null
         $script:imageStatus = 'OK'
+        $script:cachedId = 'sha256:' + ('a' * 64)
+        $script:builtId = 'sha256:' + ('b' * 64)
+        $script:buildStatus = 'OK'
+        $script:imageVerificationStatus = 'OK'
+        $script:buildCleanupStatus = 'OK'
+        $script:context = Join-Path $TestDrive 'context'
+        $null = [IO.Directory]::CreateDirectory($script:context)
+        [IO.File]::WriteAllText((Join-Path $script:context 'Dockerfile'), "FROM scratch`nCOPY default.conf /")
+        [IO.File]::WriteAllText((Join-Path $script:context 'default.conf'), 'fixture v2')
+        $script:buildSettings = @{ BuildContext = $script:context; Dockerfile = 'Dockerfile'; BuildArgs = 'APP_VERSION=v2' }
         $script:ready = 'READY WITH WARNINGS'
         $script:backupFailure = ''
         $script:transferSuccess = $true
@@ -77,15 +88,26 @@ Describe 'Quick Deploy orchestration' {
                     [pscustomobject]@{
                         Status = $script:inspectStatus; ImageStatus = $script:imageStatus
                         Identity = @{ Uid = 1000; Daemon = 'fixture' }; Previous = $previous
-                        Model = [pscustomobject]@{ ImageId = 'sha256:approved'; Port = $port; HostIP = '127.0.0.1'; ContainerPort = 80 }
+                        Model = [pscustomobject]@{ ImageId = $(if ($script:imageStatus -eq 'OK') { $script:cachedId }); Image = $Request.Image; Port = $port; HostIP = '127.0.0.1'; ContainerPort = 80 }
                     }
                 }
+                build_inputs { @{ Status = 'OK'; BuildContext = $script:context; Dockerfile = 'Dockerfile'; BuildArgs = 'APP_VERSION=v2' } }
+                build_image {
+                    if ($Request.BuildArgs[0] -cne 'APP_VERSION=v2' -or $Request.Dockerfile -cne 'Dockerfile' -or
+                        $Request.ArchiveHash -cnotmatch '^[a-f0-9]{64}$') { throw 'Wrong build inputs' }
+                    @{ Status = $script:buildStatus; BuildDigests = @($script:cachedId, $script:builtId); Published = $false }
+                }
+                verify_image {
+                    if ($Request.BuildDigests.Count -ne 2 -or $script:builtId -cnotin $Request.BuildDigests) { throw 'Build IDs were not pinned' }
+                    @{ Status = $script:imageVerificationStatus; ImageId = $script:builtId; Published = $false }
+                }
+                cleanup_build { @{ Status = $script:buildCleanupStatus; Published = $false } }
                 apply { [pscustomobject]@{ Status = $script:applyStatus; Published = $script:applyStatus -eq 'OK' } }
                 observe { [pscustomobject]@{ Status = 'OK'; ActiveFile = 'Approved'; Container = 'Running' } }
                 verify {
                     $script:lastVerification = $Request.Clone()
                     [pscustomobject]@{
-                        Status = $script:verifyStatus; Runtime = @{ ImageId = 'sha256:approved' }
+                        Status = $script:verifyStatus; Runtime = @{ ImageId = $Request.Approved.Model.ImageId }
                         Health = @{ Status = $script:health; Attempts = 1; HttpStatus = 200 }
                         Version = @{ Status = $script:version; ResponseMatched = $script:version -eq 'PASS' }
                     }
@@ -103,14 +125,21 @@ Describe 'Quick Deploy orchestration' {
         }
         Mock Invoke-RemoteBackup {
             if ($HostAlias -cne 'selected' -or $BackupId -notmatch '^[a-f0-9]{32}$') { throw 'Wrong backup target or ID' }
+            if ($Operation -eq 'Create' -and (@($SourcePath).Count -ne 1 -or $SourcePath[0] -cne '/srv/fixture/compose.yaml')) { throw 'Expected the active remote Compose file' }
             $script:steps.Add($Operation)
             $success = $Operation -ne $script:backupFailure
             [pscustomobject]@{ Success = $success; IntegrityVerified = $success; Location = '/fixture-backup'; Status = $(if ($success) { 'Success' } else { 'IntegrityFailure' }) }
         }
         Mock Invoke-RemoteFileTransfer {
             if ($HostAlias -cne 'selected' -or $Direction -ne 'Upload' -or $OverwritePolicy -ne 'FailIfExists' -or
-                $Destination -cnotmatch '^/srv/fixture/\.devops-quick-[a-f0-9]{32}/compose\.yaml$') { throw 'Unsafe upload' }
-            $script:steps.Add('upload')
+                $Destination -cnotmatch '^(?:/srv/fixture/\.devops-quick-[a-f0-9]{32}/compose\.yaml|/tmp/\.devops-quick-build-[a-f0-9]{32}/context\.tar\.gz)$') { throw 'Unsafe upload' }
+            if ($Destination.EndsWith('/context.tar.gz')) {
+                if ((Get-Item -LiteralPath $Source).Length -le 0) { throw 'Empty context archive' }
+                $script:steps.Add('upload context')
+            } else {
+                $script:uploadedCompose = [IO.File]::ReadAllText($Source)
+                $script:steps.Add('upload')
+            }
             [pscustomobject]@{ Success = $script:transferSuccess; Status = 'TransferFailure'; Code = 'StreamFailed' }
         }
     }
@@ -119,7 +148,8 @@ Describe 'Quick Deploy orchestration' {
         $result = Invoke-QuickDeploy selected $script:quickPlan $script:approve
         $result.Status | Should Be SUCCESS
         $result.BackupStatus | Should Be 'NOT APPLICABLE'
-        $result.ObservedImageId | Should Be 'sha256:approved'
+        $result.ObservedImageId | Should Be $script:cachedId
+        $script:preview.ImageAction | Should Be 'Reuse verified cached image'
         $result.Version.ResponseMatched | Should Be $true
         $script:preview.ProbeOrigin | Should Match '127.0.0.1:8080'
         $result.OrdinaryDockerAccess | Should Be VERIFIED
@@ -128,6 +158,125 @@ Describe 'Quick Deploy orchestration' {
         ($script:steps -join ',') | Should Be 'inspect,preflight,confirm,inspect,prepare,upload,apply,verify,cleanup'
         ($result | ConvertTo-Json -Depth 10) | Should Not Match 'fixture-private-response'
         Assert-MockCalled Start-QuickDeploySudoSession -Scope It -Times 0 -Exactly
+    }
+
+    It 'builds a confirmed cache miss only after confirmation and verifies the result before the required backup' {
+        $script:type = 'Update'
+        $script:imageStatus = 'ImageUnavailable'
+        $plan = $script:quickPlan + $script:buildSettings
+        $result = Invoke-QuickDeploy selected $plan { $false }
+        $result.Status | Should Be CANCELLED
+        ($script:steps -join ',') | Should Be 'inspect,preflight'
+
+        $script:steps.Clear()
+        $result = Invoke-QuickDeploy selected $plan $script:approve
+        if (-not $result.Success) { throw "Stopped at $($result.Stage). $($result.Reason)" }
+        $script:preview.IntendedImageId | Should Be 'PENDING BUILD'
+        $script:preview.BuildContext | Should Be $script:context
+        $script:preview.BuildArgs | Should Be 'APP_VERSION=v2'
+        $result.ObservedImageId | Should Be $script:builtId
+        $result.BackupVerified | Should Be $true
+        $result.BuildCleanupStatus | Should Be VERIFIED
+        ($script:steps -join ',') | Should Be 'inspect,preflight,confirm,inspect,prepare_build,upload context,build_image,verify_image,cleanup_build,Create,Verify,prepare,upload,apply,verify,cleanup'
+    }
+
+    It 'uses the Dockerfile beside the selected Compose file without asking for the folder again' {
+        $plan = $script:quickPlan.Clone()
+        $plan.ComposeFile = Join-Path $script:context 'release.yaml'
+        [IO.File]::Copy($script:quickPlan.ComposeFile, $plan.ComposeFile, $true)
+        $script:imageStatus = 'ImageUnavailable'
+        $result = Invoke-QuickDeploy selected $plan { param($preview) $script:preview = $preview; $false } -ReadBuildSettings { throw 'Unexpected build prompt' }
+        $result.Status | Should Be CANCELLED
+        $script:preview.BuildContext | Should Be $script:context
+        $script:preview.Dockerfile | Should Be Dockerfile
+        ($script:steps -join ',') | Should Be 'inspect,preflight'
+    }
+
+    It 'reports a missing image as needing build settings when the operator cancels setup' {
+        $script:imageStatus = 'ImageUnavailable'
+        $result = Invoke-QuickDeploy selected $script:quickPlan $script:approve -ReadBuildSettings { }
+        $result.Status | Should Be CANCELLED
+        $result.ImageAction | Should Be 'Build settings required'
+        ($script:steps -join ',') | Should Be 'inspect,preflight'
+    }
+
+    It 'keeps the authenticated sudo worker for build setup, preparation and image verification' {
+        $script:imageStatus = 'ImageUnavailable'
+        $script:cacheFailure = 'ImageUnavailable'
+        $script:ordinaryFailure = @{ Status = 'PermissionDenied'; SudoSocket = $script:socketId; Uid = 1000 }
+        $result = Invoke-QuickDeploy selected $script:quickPlan $script:approve -InteractiveAuthentication -ApproveDockerSudo { $true } -ReadBuildSettings {
+            param($image, $readTerminal)
+            $inputs = & $readTerminal
+            @{ BuildContext = $inputs.BuildContext; Dockerfile = $inputs.Dockerfile; BuildArgs = $inputs.BuildArgs }
+        }
+        if (-not $result.Success) { throw "Stopped at $($result.Stage). $($result.Reason)" }
+        foreach ($stage in 'build_inputs','prepare_build','build_image','verify_image') {
+            $script:workerSessions.Contains("${stage}:one-session") | Should Be $true
+        }
+        $script:workerSessions.Contains('cleanup_build:') | Should Be $true
+    }
+
+    It 'blocks all preparation when lookup results or SSH access are unverified' {
+        $plan = $script:quickPlan + $script:buildSettings
+        foreach ($code in 'ImageLookupFailed','ImageAccessDenied','SshFailed','SudoFailed') {
+            $script:steps.Clear()
+            if ($code -like 'Image*') { $script:imageStatus = $code }
+            else { $script:ordinaryFailure = @{ Status = $code } }
+            $result = Invoke-QuickDeploy selected $plan $script:approve
+            $result.InspectionCode | Should Be $code
+            $result.Reason | Should Be (Get-QuickDeployReason $code)
+            ($script:steps -join ',') | Should Not Match 'confirm|build|upload'
+        }
+    }
+
+    It 'keeps the active deployment untouched on upload, build, image verification or backup failure' {
+        $script:type = 'Update'
+        $script:imageStatus = 'ImageUnavailable'
+        $plan = $script:quickPlan + $script:buildSettings
+        foreach ($stage in 'ImageUpload','ImageBuild','ImageVerification','Backup') {
+            $script:steps.Clear()
+            $script:transferSuccess = $stage -ne 'ImageUpload'
+            $script:buildStatus = if ($stage -eq 'ImageBuild') { 'ImageBuildFailed' } else { 'OK' }
+            $script:imageVerificationStatus = if ($stage -eq 'ImageVerification') { 'BuiltImageMismatch' } else { 'OK' }
+            $script:backupFailure = 'Verify'
+            $result = Invoke-QuickDeploy selected $plan $script:approve
+            $result.Stage | Should Be $stage
+            $result.Status | Should Be FAILED
+            $result.DeploymentOutcome | Should Be 'NOT STARTED'
+            ($script:steps -join ',') | Should Match 'cleanup_build'
+            ($script:steps -join ',') | Should Not Match ',prepare,|apply'
+        }
+    }
+
+    It 'reports unconfirmed build staging cleanup even when a later backup fails' {
+        $script:type = 'Update'
+        $script:imageStatus = 'ImageUnavailable'
+        $script:buildCleanupStatus = 'BuildCleanupUnverified'
+        $script:backupFailure = 'Create'
+        $result = Invoke-QuickDeploy selected ($script:quickPlan + $script:buildSettings) $script:approve
+        $result.Stage | Should Be Backup
+        $result.BuildCleanupStatus | Should Be UNCONFIRMED
+        $result.BuildStagingPath | Should Match '^/tmp/\.devops-quick-build-'
+        ($script:steps -join ',') | Should Not Match ',apply'
+    }
+
+    It 'requires fresh review when the image tag, Compose file or selected context changes during confirmation' {
+        $script:imageStatus = 'ImageUnavailable'
+        foreach ($change in 'tag','compose','context') {
+            $plan = $script:quickPlan + $script:buildSettings
+            $script:steps.Clear()
+            $result = Invoke-QuickDeploy selected $plan {
+                switch ($change) {
+                    tag { $plan.Image = 'fixture/demo:v3' }
+                    compose { [IO.File]::WriteAllText($plan.ComposeFile, 'changed compose') }
+                    context { [IO.File]::WriteAllText((Join-Path $script:context 'default.conf'), 'changed context') }
+                }
+                $true
+            }
+            $result.Stage | Should Be Recheck
+            $result.Reason | Should Match 'fresh plan'
+            ($script:steps -join ',') | Should Be 'inspect,preflight'
+        }
     }
 
     It 'prompts only after proven denial and pins the accepted socket for inspection, preflight, apply and verification' {
@@ -348,7 +497,7 @@ Describe 'Quick Deploy orchestration' {
         (Invoke-QuickDeploy selected $script:quickPlan $script:approve).Reason | Should Match 'could not be attributed'
         $script:inspectStatus = 'OK'
         $script:imageStatus = 'ImageUnavailable'
-        (Invoke-QuickDeploy selected $script:quickPlan $script:approve).Reason | Should Match 'daemon cache'
+        (Invoke-QuickDeploy selected $script:quickPlan $script:approve).Reason | Should Match 'absent.*build context'
         $script:steps.Contains('confirm') | Should Be $false
     }
 
@@ -434,7 +583,7 @@ Describe 'Quick Deploy orchestration' {
                 'Canonical absolute*' { $script:quickPlan.TargetDirectory }
                 'Stable Compose*' { $script:quickPlan.Project }
                 'Expected Compose*' { $script:quickPlan.Service }
-                'Prebuilt Docker*' { $script:quickPlan.Image }
+                'Docker image*' { $script:quickPlan.Image }
                 'HTTP health*' { $script:quickPlan.HealthPath }
                 'HTTP version*' { '' }
                 'Retry Docker operations*' { $script:steps.Add('sudo menu'); 'yes' }
@@ -453,7 +602,7 @@ Describe 'Quick Deploy orchestration' {
         BeforeEach {
             $script:profilePath = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).json"
             $script:v2Path = Join-Path $TestDrive 'compose-v2.yaml'
-            [IO.File]::WriteAllText($script:v2Path, 'v2 fixture bytes')
+            [IO.File]::WriteAllText($script:v2Path, $script:v1Compose.Replace(':v1', ':v2'))
             $script:usingSaved = $false
             $script:confirmRun = 'y'
             $script:saveChoice = 'y'
@@ -475,10 +624,12 @@ Describe 'Quick Deploy orchestration' {
                     'Canonical absolute*' { if ($script:usingSaved) { '' } else { $script:quickPlan.TargetDirectory } }
                     'Stable Compose*' { if ($script:usingSaved) { '' } else { $script:quickPlan.Project } }
                     'Expected Compose*' { if ($script:usingSaved) { '' } else { $script:quickPlan.Service } }
-                    'Prebuilt Docker*' { if ($script:usingSaved) { 'fixture/demo:v2' } else { 'fixture/demo:v1' } }
+                    'Docker image*' { if ($script:usingSaved) { 'fixture/demo:v2' } else { 'fixture/demo:v1' } }
                     'HTTP health*' { if ($script:usingSaved) { '' } else { '/health' } }
                     'HTTP version*' { if ($script:usingSaved) { '' } else { '/version' } }
                     'Expected version*' { if ($script:usingSaved) { 'v2' } else { 'v1' } }
+                    'Local Windows build context*' { $script:context }
+                    'Non-secret NAME=value build arguments*' { 'APP_VERSION=v2' }
                     'Approve the displayed Quick Deploy*' { $script:steps.Add('confirm'); $script:confirmRun }
                     'Save deployment inputs*' { $script:saveChoice }
                     'New deployment profile name*' { $script:profileName }
@@ -518,7 +669,8 @@ Describe 'Quick Deploy orchestration' {
             Start-DevOpsCLI
             ($script:messages -join ' ') | Should Match 'Local Compose file.*candidate.yaml'
             ($script:steps -join ',') | Should Be 'inspect,preflight,confirm,inspect,Create,Verify,prepare,upload,apply,verify,cleanup'
-            $script:lastCompose | Should Be 'v2 fixture bytes'
+            ($script:lastCompose | ConvertFrom-Json).services.web.image | Should Be 'fixture/demo:v2'
+            $script:uploadedCompose | Should Be $script:lastCompose
             $script:lastVerification.Image | Should Be 'fixture/demo:v2'
             $script:lastVerification.Directory | Should Be $profile.Plan.TargetDirectory
             $script:lastVerification.Project | Should Be $profile.Plan.Project
@@ -568,6 +720,30 @@ Describe 'Quick Deploy orchestration' {
             Assert-MockCalled Read-Host -Scope It -Times 1 -Exactly -ParameterFilter { $Prompt -like 'Save deployment inputs*' }
         }
 
+        It 'uses a legacy profile with menu-entered build settings and persists them only on explicit save' {
+            $script:usingSaved = $true
+            $script:imageStatus = 'ImageUnavailable'
+            $script:type = 'Update'
+            $record = New-DeploymentProfileRecord ('1' * 32) 'demo' 'selected' $script:quickPlan
+            Write-DeploymentProfileStore (Read-DeploymentProfileStore) $record
+            $original = Read-DeploymentProfileStore
+            foreach ($answer in '', 'u') {
+                $script:saveChoice = $answer
+                $script:steps.Clear()
+                $script:menuQueue = [Collections.Generic.Queue[int]]::new()
+                @(16,3,1,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+                Start-DevOpsCLI
+                ($script:steps -join ',') | Should Match 'confirm,inspect,prepare_build,upload context,build_image,verify_image,cleanup_build,Create,Verify,prepare,upload,apply,verify,cleanup$'
+                $saved = Read-DeploymentProfileStore
+                if (-not $answer) { $saved.Raw | Should Be $original.Raw }
+                else {
+                    $saved.Profiles[0].Plan.BuildContext | Should Be $script:context
+                    $saved.Profiles[0].Plan.Dockerfile | Should Be 'Dockerfile'
+                    $saved.Profiles[0].Plan.BuildArgs | Should Be 'APP_VERSION=v2'
+                }
+            }
+        }
+
         It 'requires a replacement for a stale SSH alias and preserves the saved profile when the run is cancelled' {
             $record = New-DeploymentProfileRecord ('1' * 32) 'old target' 'old-alias' $script:quickPlan
             Write-DeploymentProfileStore (Read-DeploymentProfileStore) $record
@@ -582,6 +758,127 @@ Describe 'Quick Deploy orchestration' {
             (Read-DeploymentProfileStore).Raw | Should Be $original.Raw
             Assert-MockCalled Read-Host -Scope It -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Save deployment inputs*' }
         }
+    }
+}
+
+Describe 'Local Compose project discovery' {
+    BeforeEach {
+        $script:folder = Join-Path $TestDrive ("sample application " + [guid]::NewGuid().ToString('N'))
+        $null = [IO.Directory]::CreateDirectory($script:folder)
+        $script:text = "services:`n  gateway:`n    image: fixture/app:v2`n    ports: ['127.0.0.1:8234:80']"
+    }
+
+    It 'requires a choice between release files and excludes unrelated YAML and implicit overrides' {
+        foreach ($name in 'compose-v1.yaml','compose-v2.yaml','compose.override.yml','custom.yml') {
+            [IO.File]::WriteAllText((Join-Path $script:folder $name), $script:text)
+        }
+        [IO.File]::WriteAllText((Join-Path $script:folder 'ci.yaml'), 'jobs: {}')
+        $script:entries = [Collections.Generic.List[string]]::new()
+        Mock Write-Host { $script:entries.Add([string]$Object) }
+        Mock Read-Host {
+            if ($Prompt -like 'Select the Compose file number*') { '2' } else { '"' + $script:folder + '"' }
+        }
+        Select-QuickDeploySource | Should Be (Join-Path $script:folder 'compose-v2.yaml')
+        $script:entries.Count | Should Be 3
+        $script:entries[2] | Should Be ("[3] " + (Join-Path $script:folder 'custom.yml'))
+        Assert-MockCalled Read-Host -Times 1 -Exactly -Scope It -ParameterFilter { $Prompt -like 'Select the Compose file number*' }
+    }
+
+    It 'accepts custom files in subdirectories and a replacement for an empty folder' {
+        $sub = Join-Path $script:folder 'inside'
+        $null = [IO.Directory]::CreateDirectory($sub)
+        $script:file = Join-Path $sub 'release candidate.yaml'
+        [IO.File]::WriteAllText($script:file, $script:text)
+        Mock Read-Host {
+            if ($Prompt -like 'Enter a replacement*') { '"' + $script:file + '"' } else { $script:folder }
+        }
+        Select-QuickDeploySource | Should Be $script:file
+        $model = Get-QuickDeployLocalModel @($script:file, 'stable')
+        $model.Service | Should Be gateway
+        $model.Image | Should Be 'fixture/app:v2'
+        $model.Ports[0].published | Should Be '8234'
+    }
+
+    It 'changes release folders while preserving the saved target identity and configured probes' {
+        $file = Join-Path $script:folder 'compose-v2.yaml'
+        [IO.File]::WriteAllText($file, $script:text)
+        $saved = @{ ComposeFile = (Join-Path $TestDrive 'v1.yaml'); Project = 'stable-identity'; TargetDirectory = '/srv/live'
+            Service = 'gateway'; Image = 'fixture/app:v1'; HealthPath = '/ready'; VersionPath = '/release'; ExpectedVersion = 'one' }
+        Mock Read-Host { if ($Prompt -like 'Local Compose*') { $script:folder } else { '' } }
+        $plan = Read-QuickDeployPlan $saved
+        $plan.ComposeFile | Should Be $file
+        $plan.Project | Should Be $saved.Project
+        $plan.TargetDirectory | Should Be $saved.TargetDirectory
+        $plan.HealthPath | Should Be '/ready'
+        $plan.ExpectedVersion | Should Be 'one'
+        $plan.Image | Should Be 'fixture/app:v2'
+        $saved.Image | Should Be 'fixture/app:v1'
+    }
+
+    It 'infers a build-only service, a relative custom Dockerfile, a selected port and a health suggestion' {
+        $sub = Join-Path $script:folder 'backend'
+        $null = [IO.Directory]::CreateDirectory($sub)
+        [IO.File]::WriteAllText((Join-Path $sub 'Dockerfile.custom'), 'FROM scratch')
+        $script:file = Join-Path $script:folder 'docker-compose.yml'
+        $source = @"
+services:
+  api:
+    build: {context: backend, dockerfile: Dockerfile.custom, args: {RELEASE: v2}}
+    ports: ["19876:80", "19877:8080"]
+    healthcheck: {test: ["CMD", "curl", "-f", "http://localhost:8080/status"]}
+"@
+        [IO.File]::WriteAllText($script:file, $source)
+        Mock Show-Menu { 2 }
+        Mock Read-Host {
+            switch -Wildcard ($Prompt) {
+                'Local Compose*' { $script:folder }
+                'Docker image tag*' { 'example/api:release2' }
+                'Canonical absolute*' { '/srv/unchanged' }
+                default { '' }
+            }
+        }
+        $resolved = $null
+        $plan = Read-QuickDeployPlan @{ Project = 'stable'; VersionPath = '/revision'; ExpectedVersion = 'separate' } -ResolvedCompose ([ref]$resolved)
+        $plan.ComposeFile | Should Be $script:file
+        $plan.Project | Should Be 'stable'
+        $plan.BuildContext | Should Be $sub
+        $plan.Dockerfile | Should Be 'Dockerfile.custom'
+        $plan.BuildArgs | Should Be 'RELEASE=v2'
+        $plan.ProbePort | Should Be '19877'
+        $plan.HealthPath | Should Be '/status'
+        $plan.ExpectedVersion | Should Be 'separate'
+        $runtime = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($resolved.Runtime)) | ConvertFrom-Json
+        $runtime.services.api.image | Should Be 'example/api:release2'
+        $runtime.services.api.PSObject.Properties.Name -contains 'build' | Should Be $false
+    }
+
+    It 'identifies malformed, incomplete, multi-service and unmappable projects before SSH' {
+        $file = Join-Path $script:folder 'arbitrary.yaml'
+        foreach ($fixture in @(
+            @{ Text = 'services: ['; Error = 'Invalid Compose YAML' },
+            @{ Text = 'jobs: {}'; Error = 'services mapping' },
+            @{ Text = 'services: {one: {}, two: {}}'; Error = 'one, two' },
+            @{ Text = $script:text.Replace('fixture/app:v2', 'example:${RELEASE:?set release}'); Error = 'RELEASE' },
+            @{ Text = $script:text + "`n" + '    environment: {FEATURE: "${MISSING_OPTION}"}'; Error = 'MISSING_OPTION' },
+            @{ Text = $script:text + "`n    env_file: ../private.env"; Error = 'gateway.env_file' },
+            @{ Text = $script:text + "`n    build: ../another"; Error = 'gateway.build.context' }
+        )) {
+            [IO.File]::WriteAllText($file, $fixture.Text)
+            $message = try { Get-QuickDeployLocalModel @($file, 'stable'); '' } catch { $_.Exception.Message }
+            $message | Should Match $fixture.Error
+        }
+    }
+
+    It 'discovers the Node-style project and identifies its exact unmappable runtime dependency' {
+        $file = Join-Path $script:folder 'compose.yaml'
+        [IO.File]::WriteAllText($file, "services:`n  web:`n    image: node:24-alpine`n    working_dir: /app`n    command: [node, server.js]`n    volumes: ['./server.js:/app/server.js:ro']`n    ports: ['127.0.0.1:3000:3000']")
+        Mock Read-Host { $script:folder }
+        Select-QuickDeploySource | Should Be $file
+        $model = Get-QuickDeployLocalModel @($file, 'node-example')
+        $model.Image | Should Be 'node:24-alpine'
+        $model.Ports[0].published | Should Be '3000'
+        $model.Blockers[0] | Should Match 'web.volumes.*server.js.*at /app/server.js'
+        $model.Runtime | Should BeNullOrEmpty
     }
 }
 
