@@ -181,7 +181,13 @@ function Read-QuickDeployProbe {
     Write-Host "Service $($plan.Service), image $($plan.Image), probe port $($port.published) -> $($port.target)/tcp."
     $health = $Defaults.HealthPath
     if (-not $health) { $health = $model.Health.([string]$port.target) }
-    $plan.HealthPath = Read-QuickDeployValue 'HTTP health path on the published port' $health
+    $prompt = 'HTTP health path on the published port'
+    if ($model.DockerHealth) { $prompt += ' (- to use the Docker health check)' }
+    $plan.HealthPath = Read-QuickDeployValue $prompt $health
+    if ($plan.HealthPath -ceq '-') {
+        if (-not $model.DockerHealth) { throw 'The service needs a configured Docker health check to omit HTTP verification.' }
+        return $true
+    }
     $version = Read-QuickDeployValue 'HTTP version path (Enter to omit if unset, - to omit a saved probe)' $Defaults.VersionPath
     if ($version -and $version -ne '-') {
         $plan.VersionPath = $version
@@ -195,7 +201,7 @@ function Read-QuickDeployPlan {
 
     $path = Select-QuickDeploySource $Defaults.ComposeFile
     if (-not $path) { return }
-    Write-Host "Using $path as the only Compose file. Automatic overrides and .env loading are disabled."
+    Write-Host "Using $path as the only Compose file. Override files are disabled. A project .env file is used for interpolation when present."
     $project = $Defaults.Project
     if (-not $project) {
         $project = ([IO.DirectoryInfo]([IO.Path]::GetDirectoryName($path))).Name.ToLowerInvariant() -replace '[^a-z0-9_-]', ''

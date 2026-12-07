@@ -276,6 +276,93 @@ class QuickDeployTests(unittest.TestCase):
             with self.assertRaisesRegex(worker.Rejected, 'UnexpectedVolume'):
                 project.plan_storage(dict(Type='First'), model)
 
+    def test_release_config_adds_nocopy_only_for_volume_reuse(self):
+        volume = dict(type='volume', source='data', target='/data', read_only=True)
+        bind = dict(type='bind', source='./server.js', target='/server.js', read_only=True,
+                    bind={'create_host_path': False})
+        data = worker.serialized(dict(services={'web': {'volumes': [volume, bind]}}, volumes={'data': {}}))
+        with patch.object(os, 'geteuid', return_value=1000, create=True):
+            deploy = worker.ProjectDeployment(dict(Directory='/srv/demo', Project='demo', Service='web', Token='test',
+                                                    ProjectServices=[{'Service': 'web'}], Image='fixture/demo:v1'))
+        with patch.object(deploy, 'config', side_effect=lambda config, *_args, **_kwargs: {'FileHash': worker.digest(config)}) as config:
+            first, model = deploy.release_config(data, {'Type': 'First'})
+            self.assertEqual(first, data)
+            self.assertNotIn('InputHash', model)
+            config.assert_called_once_with(data, 'fixture/demo:v1')
+
+            update, model = deploy.release_config(data, {'Type': 'Update', 'Model': {'Volumes': {'data': 'demo_data'}}})
+            self.assertEqual(json.loads(update)['services']['web']['volumes'], [dict(volume, volume={'nocopy': True}), bind])
+            self.assertEqual(model, {'FileHash': worker.digest(update), 'InputHash': worker.digest(data)})
+            config.assert_called_with(update, 'fixture/demo:v1', volume_nocopy={'data'})
+
+    def test_new_service_can_add_a_named_volume_but_cannot_take_over_existing_storage(self):
+        request = dict(Directory='/srv/demo', Project='demo', Service='web', Token='test', ProjectServices=[{'Service': 'web'}])
+        with patch.object(os, 'geteuid', return_value=1000, create=True):
+            deploy = worker.ProjectDeployment(request)
+        previous = dict(Type='Update', Model=dict(Services=[dict(Service='web', Dependencies={}, Bindings=[])]))
+        db = dict(Service='db', Bindings=[], Dependencies={},
+                  Mounts=[dict(Type='volume', Source='demo_data', Target='/data', ReadOnly=False)])
+        required = {'condition': 'service_healthy', 'required': True}
+        web = dict(Service='web', Dependencies={'db': required}, Bindings=[])
+        model = dict(Volumes={'data': 'demo_data'}, Services=[web, db])
+        with patch.object(deploy, 'docker', return_value=b''):
+            deploy.check_topology(previous, model)
+            deploy.plan_storage(previous, model)
+        with patch.object(deploy, 'docker', return_value=b'demo_data\n'):
+            with self.assertRaisesRegex(worker.Rejected, 'UnexpectedVolume'):
+                deploy.plan_storage(previous, model)
+        web['Mounts'] = db['Mounts']
+        with self.assertRaisesRegex(worker.Rejected, 'VolumeTopologyChanged'):
+            deploy.plan_storage(previous, model)
+
+    def test_image_declared_volumes_must_be_covered_for_every_consumer(self):
+        image = 'fixture/db:v1'
+        request = dict(Directory='/srv/demo', Project='demo', Service='db', Token='test')
+        with patch.object(os, 'geteuid', return_value=1000, create=True):
+            deploy = worker.ProjectDeployment(request)
+        consumer = dict(Image=image, Mounts=[dict(Type='volume', Target='/data')])
+        inspection = worker.serialized(dict(Id=IMAGE_ID, Config=dict(Volumes={'/data': {}})))
+        with patch.object(deploy, 'docker', return_value=inspection):
+            self.assertEqual(deploy.image_for_model(image, dict(Services=[consumer])), IMAGE_ID)
+            with self.assertRaisesRegex(worker.Rejected, 'ImageDeclaresVolumes'):
+                deploy.image_for_model(image, dict(Services=[consumer, dict(Image=image)]))
+
+    def test_fixed_container_names_cannot_be_adopted_or_renamed(self):
+        request = dict(Directory='/srv/demo', Project='demo', Service='web', Token='test')
+        with patch.object(os, 'geteuid', return_value=1000, create=True):
+            deploy = worker.Deployment(request)
+        model = dict(ContainerName='demo.web')
+        previous = dict(Type='Update', Model=model, Runtime={'Container': 'id'})
+        with patch.object(deploy, 'docker', return_value=b'id\n') as docker:
+            deploy.check_container_names(previous, model)
+            docker.assert_called_with('container', 'ls', '-aq', '--no-trunc', '--filter', r'name=^/demo\.web$')
+            with self.assertRaisesRegex(worker.Rejected, 'ContainerNameConflict'):
+                deploy.check_container_names(dict(Type='First'), model)
+        with self.assertRaisesRegex(worker.Rejected, 'ContainerNameChangeBlocked'):
+            deploy.check_container_names(previous, dict(ContainerName='demo.new'))
+
+    def test_failed_http_probe_does_not_leave_a_storage_lock_after_mounts_are_verified(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(os, 'geteuid', return_value=1000, create=True):
+            mount = dict(Type='volume', Source='demo_data', Target='/data', ReadOnly=False)
+            row = dict(Service='web', ConfigDigest='config', Image='fixture/demo:v1', ImageId=IMAGE_ID,
+                       Port=8080, Bindings=[{}], Mounts=[mount])
+            request = dict(Directory=folder, Project='demo', Service='web', Token='token',
+                           ProjectServices=[dict(Service='web', HealthPath='/')],
+                           Approved=dict(Identity={'Uid': 1000}, Previous={'Type': 'First'},
+                                         Model=dict(FileHash=worker.digest(SOURCE), Services=[row], Volumes={'data': 'demo_data'})))
+            deploy = worker.ProjectDeployment(request)
+            deploy.pending.write_text('token')
+            deploy.active.write_bytes(SOURCE)
+            with patch.multiple(deploy, lock=contextlib.nullcontext, identity=lambda: {'Uid': 1000},
+                                file_bytes=Path.read_bytes, container=lambda: {'web': {'State': {}}}), \
+                    patch.object(deploy, 'verify_storage', return_value={'VolumeState': {}}), \
+                    patch.object(worker, 'probe', return_value={'Status': 'FAIL', 'HttpStatus': 404}), \
+                    patch.object(worker.Deployment, 'running', return_value={'Container': 'app', 'ImageId': IMAGE_ID, 'StartedAt': 'time'}):
+                result = deploy.verify()
+                self.assertEqual(result['Services'][0]['Reason'], 'HttpHealthFailed')
+                self.assertTrue(result['StorageVerified'])
+                self.assertFalse(deploy.pending.exists())
+
     @unittest.skipUnless(os.name == 'posix' and os.getenv('DEVOPS_T25D_LIVE'), 'requires disposable Ubuntu Docker')
     def test_live_bind_updates_and_named_volume_persistence(self):
         import runpy
@@ -287,6 +374,7 @@ class QuickDeployTests(unittest.TestCase):
         docker = ['docker', '--host', 'unix:///var/run/docker.sock']
         image = os.environ['DEVOPS_T25D_IMAGE']
         image_v2 = os.environ['DEVOPS_T25D_IMAGE_V2']
+        postgres = os.environ.get('DEVOPS_QUICK_DEPLOY_POSTGRES_IMAGE')
         self.assertNotEqual(subprocess.check_output([*docker, 'image', 'inspect', '-f', '{{.Id}}', image]),
                             subprocess.check_output([*docker, 'image', 'inspect', '-f', '{{.Id}}', image_v2]))
         stamp = uuid.uuid4().hex[:10]
@@ -303,7 +391,8 @@ class QuickDeployTests(unittest.TestCase):
                     candidate.write_text(json.dumps(dict(services=services, **({'volumes': volumes} if volumes else {}))))
                     model = reader['resolve'](candidate, project)
                     data = base64.b64decode(model['Runtime'])
-                    specs = [dict(Service=name, Image=settings['image']) for name, settings in services.items()]
+                    specs = [dict(Service=name, Image=settings['image'], **({'DockerHealthOnly': True} if name == 'db' else {}))
+                             for name, settings in services.items()]
                     if health:
                         specs[0].update(HealthPath='/health', ProbePort=health, VersionPath='/version',
                                         VersionHash=worker.digest(expected))
@@ -339,9 +428,10 @@ class QuickDeployTests(unittest.TestCase):
                     verified = run('verify')
                     self.assertEqual({row['Status'] for row in verified['Services']}, {'PASS'}, verified)
                     run('cleanup')
-                    return {row['Service']: row['Container'] for row in verified['Services']}, archive, data, verified['Storage']
+                    return {row['Service']: row['Container'] for row in verified['Services']}, archive, data, verified.get('Storage', [])
 
                 bind_project, volume_project = 't25d-bind-' + stamp, 't25d-volume-' + stamp
+                db_project = 'quick-deploy-db-' + stamp
                 try:
                     with socket.socket() as listener:
                         listener.bind(('127.0.0.1', 0))
@@ -376,21 +466,69 @@ class QuickDeployTests(unittest.TestCase):
                     c, _, _, _ = release(bind_project, bind_services, health=port, expected=b'v2-new')
                     self.assertEqual(b, c)
 
-                    volume_services = {'app': dict(image=image, command=['sleep', '300'], volumes=['data:/data']),
+                    volume_services = {'app': dict(image=image, command=['sleep', '300'],
+                                                   volumes=['data:/data', 'empty:/t25d-empty:ro']),
                                        'peer': dict(image=image, command=['sleep', '300'])}
-                    name = volume_project + '_data'
-                    a, _, _, _ = release(volume_project, volume_services, {'data': {}})
-                    identity = subprocess.check_output([*docker, 'volume', 'inspect', name])
+                    volumes = {'data': {}, 'empty': {}}
+                    names = [volume_project + suffix for suffix in ('_data', '_empty')]
+                    seed = subprocess.check_output([*docker, 'run', '--rm', '--network', 'none', '--entrypoint', 'cat',
+                                                    image_v2, '/t25d-empty/seed.txt'])
+                    self.assertEqual(seed, b'image seed\n')
+                    a, _, first_compose, _ = release(volume_project, volume_services, volumes)
+                    identity = subprocess.check_output([*docker, 'volume', 'inspect', *names])
+                    self.assertEqual(subprocess.check_output([*docker, 'exec', a['app'], 'ls', '-A', '/t25d-empty']), b'')
+                    first_mounts = json.loads(first_compose)['services']['app']['volumes']
+                    self.assertTrue(all(not mount.get('volume', {}).get('nocopy') for mount in first_mounts))
                     subprocess.check_call([*docker, 'exec', a['app'], 'sh', '-c', 'printf T25d-persisted >/data/fixture'])
                     volume_services['app']['image'] = image_v2
-                    b, _, _, verified = release(volume_project, volume_services, {'data': {}})
+                    b, archive, _, verified = release(volume_project, volume_services, volumes)
                     self.assertNotEqual(a['app'], b['app'])
                     self.assertEqual(a['peer'], b['peer'])
-                    self.assertEqual(subprocess.check_output([*docker, 'volume', 'inspect', name]), identity)
+                    self.assertEqual(subprocess.check_output([*docker, 'volume', 'inspect', *names]), identity)
                     self.assertEqual(subprocess.check_output([*docker, 'exec', b['app'], 'cat', '/data/fixture']), b'T25d-persisted')
-                    self.assertEqual(verified[0]['Action'], 'Reused and verified')
+                    self.assertEqual(subprocess.check_output([*docker, 'exec', b['app'], 'ls', '-A', '/t25d-empty']), b'')
+                    self.assertEqual({item['Action'] for item in verified}, {'Reused and verified'})
+                    actual = json.loads(subprocess.check_output([*docker, 'inspect', '-f', '{{json .HostConfig.Mounts}}', b['app']]))
+                    self.assertEqual({(mount['Source'], mount['Target'], mount.get('ReadOnly', False)) for mount in actual},
+                                     {(names[0], '/data', False), (names[1], '/t25d-empty', True)})
+                    self.assertTrue(all(mount['VolumeOptions']['NoCopy'] for mount in actual))
+                    self.assertEqual(next((archive / 'archive/files').rglob('compose.yaml')).read_bytes(), first_compose)
+
+                    if postgres:
+                        with socket.socket() as listener:
+                            listener.bind(('127.0.0.1', 0))
+                            pg_port = listener.getsockname()[1]
+                        app = {'api': dict(image=image, command=['sleep', '300']),
+                               'peer': dict(image=image, command=['sleep', '300'])}
+                        before_db, _, _, _ = release(db_project, app)
+                        (project_dir / '.env').write_text('POSTGRES_PASSWORD=disposable-fixture-only\n')
+                        app['db'] = dict(image=postgres, container_name=db_project + '-db', shm_size='128m',
+                                         environment={'POSTGRES_PASSWORD': '${POSTGRES_PASSWORD}'},
+                                         ports=[f'127.0.0.1:{pg_port}:5432'], volumes=['data:/var/lib/postgresql/data'],
+                                         healthcheck=dict(test=['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres'],
+                                                          interval='1s', timeout='2s', retries=20))
+                        app['api'].update(image=image_v2, depends_on={'db': {'condition': 'service_healthy'}})
+                        after_add, _, _, storage = release(db_project, app, {'data': {}})
+                        self.assertEqual(after_add['peer'], before_db['peer'])
+                        self.assertNotEqual(after_add['api'], before_db['api'])
+                        self.assertEqual(storage[0]['Action'], 'Verified')
+                        cid = after_add['db']
+                        shared = subprocess.check_output([*docker, 'inspect', '-f', '{{.HostConfig.ShmSize}} {{.Name}}', cid])
+                        self.assertEqual(shared.decode().strip(), f'134217728 /{db_project}-db')
+                        query = [*docker, 'exec', cid, 'psql', '-U', 'postgres', '-Atc']
+                        subprocess.check_output([*query, "CREATE TABLE fixture (value text); INSERT INTO fixture VALUES ('retained');"])
+                        volume_name = db_project + '_data'
+                        db_identity = subprocess.check_output([*docker, 'volume', 'inspect', volume_name])
+                        app['api']['image'] = image
+                        after_update, _, _, storage = release(db_project, app, {'data': {}})
+                        self.assertEqual(after_update['peer'], before_db['peer'])
+                        self.assertNotEqual(after_update['api'], after_add['api'])
+                        query[len(docker) + 1] = after_update['db']
+                        self.assertEqual(subprocess.check_output([*query, 'SELECT value FROM fixture;']), b'retained\n')
+                        self.assertEqual(subprocess.check_output([*docker, 'volume', 'inspect', volume_name]), db_identity)
+                        self.assertEqual(storage[0]['Action'], 'Reused and verified')
                 finally:
-                    for project in (bind_project, volume_project):
+                    for project in (bind_project, volume_project, db_project):
                         filter_arg = 'label=com.docker.compose.project=' + project
                         for resource in ('container', 'network'):
                             ids = subprocess.check_output([*docker, resource, 'ls', '-q', '--filter', filter_arg]).decode().split()

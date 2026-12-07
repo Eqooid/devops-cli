@@ -248,7 +248,8 @@ function Get-QuickDeployInputError {
     $endpoint = '\A/(?!/)[A-Za-z0-9._~/\-]{0,255}\z'
     $healthPath = $Plan.HealthPath
     $versionPath = $Plan.VersionPath
-    if ($healthPath -isnot [string] -or $healthPath -cnotmatch $endpoint -or
+    if ($healthPath -isnot [string] -or ($healthPath -cne '-' -and $healthPath -cnotmatch $endpoint) -or
+        ($healthPath -ceq '-' -and $versionPath) -or
         ($versionPath -and ($versionPath -isnot [string] -or $versionPath -cnotmatch $endpoint -or
         $Plan.ExpectedVersion -isnot [string] -or -not $Plan.ExpectedVersion -or $Plan.ExpectedVersion.Length -gt 4096)) -or
         (-not $Plan.VersionPath -and $Plan.ExpectedVersion)) {
@@ -312,9 +313,12 @@ function New-QuickDeployContextArchive {
 }
 
 function Test-QuickDeployComposeSnapshot {
-    param([string]$Path, [byte[]]$Source)
+    param([string]$Path, [byte[]]$Source, [string]$EnvironmentHash)
 
     try {
+        if ($EnvironmentHash -and (Get-QuickDeployLocalModel @('--env-snapshot', $Path)).EnvironmentHash -cne $EnvironmentHash) {
+            return $false
+        }
         if ((Get-TransferLocalFileKind $Path) -ne 'Regular') { return $false }
         $stream = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
         try {
@@ -473,7 +477,9 @@ function Invoke-QuickDeploy {
             finally { $memory.Dispose() }
         } finally { $stream.Dispose() }
         $source = $original
-        if (-not $ResolvedCompose -and ($Plan.ServiceProbes -or [Text.Encoding]::UTF8.GetString($original) -cmatch '\bvolumes\b')) {
+        $envPath = Join-Path ([IO.Path]::GetDirectoryName($path)) '.env'
+        if (-not $ResolvedCompose -and ($Plan.ServiceProbes -or $Plan.HealthPath -ceq '-' -or (Test-Path -LiteralPath $envPath) -or
+            [Text.Encoding]::UTF8.GetString($original) -cmatch '\bvolumes\b')) {
             try {
                 $discovery = @($path, $Plan.Project)
                 if (-not $Plan.ServiceProbes) { $discovery += $Plan.Image }
@@ -487,6 +493,7 @@ function Invoke-QuickDeploy {
             finally { $sha.Dispose() }
             if ($ResolvedCompose.Blockers) { $report.Reason = $ResolvedCompose.Blockers -join ' '; return $report }
             if ($hash -cne $ResolvedCompose.SourceHash -or
+                ($ResolvedCompose.EnvironmentHash -and (Get-QuickDeployLocalModel @('--env-snapshot', $path)).EnvironmentHash -cne $ResolvedCompose.EnvironmentHash) -or
                 (-not $Plan.ServiceProbes -and ($Plan.Service -cne $ResolvedCompose.Service -or $Plan.Image -cne $ResolvedCompose.Image))) {
                 $report.Reason = 'Selected Compose inputs changed during discovery. Review the file again.'
                 return $report
@@ -512,12 +519,13 @@ function Invoke-QuickDeploy {
     }
     $ssh = @{ HostAlias = $HostAlias; InteractiveAuthentication = $InteractiveAuthentication }
     $jobs = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
-    if ($Plan.ServiceProbes -or $ResolvedCompose.Storage) {
+    if ($Plan.ServiceProbes -or $ResolvedCompose.Storage -or $Plan.HealthPath -ceq '-') {
         $probes = if ($Plan.ServiceProbes) { ConvertFrom-Json $Plan.ServiceProbes } else { [pscustomobject]$Plan }
         if (@($probes).Count -ne $ResolvedCompose.Services.Count) { $report.Reason = 'Service selection changed.'; return $report }
         $request.ProjectServices = @(foreach ($item in $ResolvedCompose.Services) {
             $probe = $probes | Where-Object Service -ceq $item.Service
             if ($probe.Image -cne $item.Image -or ($item.Ports.Count -and -not $probe.HealthPath) -or
+                ($probe.HealthPath -ceq '-' -and -not $item.DockerHealth) -or
                 (-not $item.Ports.Count -and ($probe.HealthPath -or $probe.VersionPath -or $probe.ProbePort))) {
                 $report.Reason = "Review the image and HTTP checks for $($item.Service)."
                 break
@@ -543,6 +551,7 @@ function Invoke-QuickDeploy {
                 $jobs.Add($item.Image, @{ Image = $item.Image; Settings = $settings; Definition = $definition; Services = @($item.Service) })
             }
             $check = @{ Service = $item.Service; Image = $item.Image; HealthPath = $probe.HealthPath; ProbePort = $probe.ProbePort }
+            if ($probe.HealthPath -ceq '-') { $check.DockerHealthOnly = $true; $check.Remove('HealthPath') }
             if ($probe.VersionPath) {
                 $sha = [Security.Cryptography.SHA256]::Create()
                 try { $check.VersionHash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($probe.ExpectedVersion.TrimEnd([char[]]"`r`n")))).Replace('-','').ToLowerInvariant() }
@@ -671,6 +680,7 @@ function Invoke-QuickDeploy {
                 $probe = $request.Clone()
                 $probe.Action = 'preflight'
                 $probe.ExpectedDaemon = $approved.Identity.Daemon
+                $probe.Approved = @{ Model = $approved.Model }
                 $result = Invoke-QuickDeployWorker @ssh -Request $probe -SudoSession $sudoSession
                 $dockerCheck.Status = $result.Status
                 $cache = $result.Checks | Where-Object Check -eq ImageCache
@@ -778,6 +788,7 @@ function Invoke-QuickDeploy {
         $preview = [pscustomobject][ordered]@{
             Target = $HostAlias; Project = $report.Project; Service = $report.Service; Type = $report.DeploymentType
             ComposeFile = $path; EffectiveModelHash = $approved.Model.ModelHash
+            EnvironmentFile = $(if ($ResolvedCompose.EnvironmentHash -and $ResolvedCompose.EnvironmentHash -cne 'absent') { $envPath })
             EffectiveService = $(if ($ResolvedCompose) { $ResolvedCompose.Summary | ConvertTo-Json -Depth 8 -Compress })
             PublishedPorts = @($bindings | ForEach-Object { "$($_.HostIP):$($_.Port) -> $($_.ContainerPort)/tcp" }) -join ', '
             PreviousVersion = $report.PreviousVersion; PreviousImageId = $report.PreviousImageId
@@ -799,6 +810,7 @@ function Invoke-QuickDeploy {
                 $spec = $request.ProjectServices | Where-Object { $_.Service -ceq $name }
                 [pscustomobject]@{
                     Service = $name; CurrentImage = $prior.Image; CurrentImageId = $runtime.ImageId; CurrentContainer = $runtime.Container
+                    ContainerName = $row.ContainerName; SharedMemoryBytes = $row.ShmSize
                     Image = $row.Image; IntendedImageId = $(if ($job.Build) { 'PENDING BUILD' } elseif ($job.Pull) { 'PENDING PULL' } else { $row.ImageId })
                     Action = $(if ($job.Build) { 'Build' } elseif ($job.Pull) { 'Pull on Ubuntu' } else { 'Reuse cached image' })
                     BuildContext = $job.Build.BuildContext; Dockerfile = $job.Build.Dockerfile; BuildArgs = $job.Build.BuildArgs
@@ -806,10 +818,10 @@ function Invoke-QuickDeploy {
                     Change = $(if (-not $prior) { 'Create' } elseif ($prior.ConfigDigest -cne $row.ConfigDigest -or $runtime.ImageId -cne $row.ImageId -or
                         @($row.Mounts | Where-Object { $_.Type -ceq 'bind' -and $approved.Model.BindPlan.($_.Source).Action -ceq 'Replace' }).Count) { 'Update' } else { 'Unchanged' })
                     Bindings = @($row.Bindings | ForEach-Object { "$($_.HostIP):$($_.Port) -> $($_.ContainerPort)/tcp" }) -join ', '
-                    ProbePort = $row.Port; Health = $(if ($spec.HealthPath) { $spec.HealthPath } else { 'No HTTP probe' }); Version = $spec.VersionPath; VersionResponseSHA256 = $spec.VersionHash
+                    ProbePort = $row.Port; Health = $(if ($spec.DockerHealthOnly) { 'Docker health check' } elseif ($spec.HealthPath) { $spec.HealthPath } else { 'No HTTP probe' }); Version = $spec.VersionPath; VersionResponseSHA256 = $spec.VersionHash
                 }
             })
-            $preview = $preview | Select-Object Target,Project,Type,ComposeFile,EffectiveModelHash,Destination,Staging,DockerMode,Backup
+            $preview = $preview | Select-Object Target,Project,Type,ComposeFile,EnvironmentFile,EffectiveModelHash,Destination,Staging,DockerMode,Backup
             $preview | Add-Member -NotePropertyName Services -NotePropertyValue $report.Services
         }
         if ($ResolvedCompose.Storage) {
@@ -819,7 +831,7 @@ function Invoke-QuickDeploy {
                         Service = $row.Service; Type = $mount.Type; Source = $mount.Source; Target = $mount.Target; ReadOnly = $mount.ReadOnly
                         Destination = if ($mount.Type -ceq 'bind') { "$($request.Directory)/$($mount.Source)" } else { $mount.Source }
                         Action = if ($mount.Type -ceq 'bind') { $approved.Model.BindPlan.($mount.Source).Action }
-                            elseif ($backupId) { 'Reuse existing Docker volume' } else { 'Create with Compose' }
+                            elseif ($approved.Previous.VolumeState.($mount.Source)) { 'Reuse existing Docker volume' } else { 'Create with Compose' }
                     }
                 }
             })
@@ -866,8 +878,8 @@ function Invoke-QuickDeploy {
 
         $report.Stage = 'Recheck'
         if (($Plan | ConvertTo-Json -Depth 5 -Compress) -cne $planSnapshot -or
-            -not (Test-QuickDeployComposeSnapshot $path $original)) {
-            $report.Reason = 'Deployment inputs or local Compose bytes changed after review. Review a fresh plan.'
+            -not (Test-QuickDeployComposeSnapshot $path $original $ResolvedCompose.EnvironmentHash)) {
+            $report.Reason = 'Deployment inputs, local Compose bytes, or the project .env changed after review. Review a fresh plan.'
             return $report
         }
         if ($hasBinds) {
@@ -946,7 +958,7 @@ function Invoke-QuickDeploy {
             }
             if ($job.Image -ceq $request.Image) { $request.Approved.Model | Add-Member -NotePropertyName ImageId -NotePropertyValue $report.ApprovedImageId -Force }
             if (($Plan | ConvertTo-Json -Depth 5 -Compress) -cne $planSnapshot -or
-                -not (Test-QuickDeployComposeSnapshot $path $original)) {
+                -not (Test-QuickDeployComposeSnapshot $path $original $ResolvedCompose.EnvironmentHash)) {
                 $report.Status = 'BLOCKED'
                 $report.Stage = 'Recheck'
                 $report.Reason = 'Deployment inputs or local Compose bytes changed after review. Review a fresh plan.'
@@ -1025,8 +1037,8 @@ function Invoke-QuickDeploy {
                 $report.Reason = Get-QuickDeployReason SudoSessionLost
                 return $report
             }
-            if (-not (Test-QuickDeployComposeSnapshot $path $original)) {
-                $report.Reason = 'The selected Compose file changed. Review a fresh plan.'
+            if (-not (Test-QuickDeployComposeSnapshot $path $original $ResolvedCompose.EnvironmentHash)) {
+                $report.Reason = 'The selected Compose file or project .env changed. Review a fresh plan.'
                 return $report
             }
             $upload = $path
@@ -1061,7 +1073,7 @@ function Invoke-QuickDeploy {
             }
             $report.Stage = 'Apply'
             if (($Plan | ConvertTo-Json -Depth 5 -Compress) -cne $planSnapshot -or
-                -not (Test-QuickDeployComposeSnapshot $path $original)) {
+                -not (Test-QuickDeployComposeSnapshot $path $original $ResolvedCompose.EnvironmentHash)) {
                 $report.Reason = 'Deployment inputs changed before Compose apply. Review a fresh plan.'
                 return $report
             }
@@ -1127,6 +1139,7 @@ function Invoke-QuickDeploy {
                         elseif ($row[0].Status -cne 'PASS') { if ($row[0].Reason) { $row[0].Reason } else { 'Service state unverified' } }
                         elseif ($row[0].Image -cne $spec.Image -or $row[0].ImageId -cne $expected.ImageId) { 'Running image mismatch' }
                         elseif ($row[0].Container -cnotmatch '^[a-f0-9]{64}$') { 'Container identity unverified' }
+                        elseif ($spec.DockerHealthOnly -and $row[0].DockerHealth -cne 'healthy') { 'Docker health check failed' }
                         elseif ($spec.HealthPath -and $row[0].Health.Status -cne 'PASS') { 'HTTP health check failed' }
                         elseif ($spec.VersionPath -and ($row[0].Version.Status -cne 'PASS' -or $row[0].Version.ResponseMatched -ne $true)) { 'HTTP version check failed' }
                     if ($reason) {
@@ -1140,8 +1153,14 @@ function Invoke-QuickDeploy {
                 if ($failures.Count -or $checked.Services.Count -ne $request.ProjectServices.Count) {
                     $report.Status = 'FAILED'; $report.Reason = "Project verification failed - $($failures -join ', ')."
                     if ($ResolvedCompose.Storage) {
-                        $cleanup = $false
-                        $report.Uncertainty = 'Storage or application verification is incomplete. Inspect the current target and backup before retrying.'
+                        if ($checked.StorageVerified -eq $true) {
+                            $report.Storage = $checked.Storage
+                            $report.LastVerified = 'Running containers and storage verified'
+                        }
+                        else {
+                            $cleanup = $false
+                            $report.Uncertainty = 'Storage verification is incomplete. Inspect the current target and backup before retrying.'
+                        }
                     }
                     return $report
                 }
@@ -1205,6 +1224,9 @@ function Get-QuickDeployReason {
         DependencyChangeBlocked { 'The update changes dependencies of an existing service.' }
         UnsupportedComposeSource { 'Compose source uses syntax or settings outside the supported Quick Deploy file format.' }
         UnsupportedComposeModel { 'The effective Compose project uses an unsupported runtime configuration.' }
+        UnsupportedContainerSetting { 'Use a valid Docker container name and a positive shared-memory size.' }
+        ContainerNameConflict { 'A fixed container name is occupied by a container outside the verified service.' }
+        ContainerNameChangeBlocked { 'The update changes the fixed name of an existing service container.' }
         UnsupportedMount { 'Mounts require a distinct, absolute container target.' }
         UnsupportedBindMount { 'Only project-relative, read-only bind mounts with default bind options are supported.' }
         UnsafeBindPath { 'A bind source or destination uses an unsafe path, reserved name, link, or special file.' }
@@ -1226,6 +1248,7 @@ function Get-QuickDeployReason {
         StorageStateChanged { 'Mount contents or volume identity changed during verification.' }
         StorageRecoveryRequired { 'A previous storage apply is unconfirmed. Inspect current Compose, containers, storage and the retained backup before clearing the pending marker.' }
         DockerHealthFailed { 'The container did not report healthy within the verification window.' }
+        DockerHealthRequired { 'The selected service needs a configured Docker health check when HTTP verification is omitted.' }
         UnsupportedPortBinding { 'Use distinct fixed IPv4 TCP ports and select a published port for HTTP verification.' }
         ImageReferenceMismatch { 'The effective Compose image differs from the intended image reference.' }
         ImageUnavailable { 'The intended image is missing from the target Docker daemon cache.' }
@@ -1254,7 +1277,7 @@ function Get-QuickDeployReason {
         InvalidBuildOutput { 'Docker build did not report a verifiable image ID.' }
         BuiltImageMismatch { 'The requested tag does not resolve to the image ID reported by the build.' }
         BuildCleanupUnverified { 'The run-owned build staging directory could not be verified or removed.' }
-        ImageDeclaresVolumes { 'The intended image declares a volume and would create persistent state.' }
+        ImageDeclaresVolumes { 'Every image-declared volume destination must be covered by a project named volume for each consuming service.' }
         ProjectConflict { 'Existing project resources or deployment files could not be attributed to the intended project and service.' }
         ConfigHashUnverified { 'Installed Compose did not return a verifiable service configuration hash.' }
         PreviousComposeUnverified { 'The existing Compose file is unreadable, invalid, or outside the supported Quick Deploy format.' }

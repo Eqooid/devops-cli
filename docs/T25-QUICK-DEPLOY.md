@@ -124,6 +124,12 @@ releases. The worker checks the same identity and actual container mount
 destinations after apply. Deployment, failure handling and staging cleanup do
 not remove volumes. The archive does not include named-volume contents.
 
+When updating a project with named volumes, the worker sets `volume.nocopy: true`
+on reused mounts in the Compose document it validates for approval and passes
+to Compose. Docker then leaves an existing empty volume empty even if the new
+image has files at its mount destination. First deployments retain Docker's
+default behavior.
+
 A storage operation creates `.devops-quick-storage-pending` under the target
 before promoting files or applying services. Successful verification removes
 it. An unconfirmed operation retains the backup and blocks subsequent deploys
@@ -136,9 +142,11 @@ Run the [T25d worker acceptance fixture](developer/testing.md#t25d-compose-stora
 on a local Ubuntu daemon. It mounts the Node fixture's `server.js` and a directory
 with spaces in its name, updates both, and checks the HTTP response, read-only
 mounts, unchanged peer and previous bytes in the verified backup. A second
-project writes a value to a named volume, updates the consuming image, and
-checks that the new container can still read the value from the same Docker
-volume. The fixture also repeats the bind release with unchanged content.
+project writes a value to one named volume and leaves another empty. It updates
+the consuming image, checks that the new container can still read the value
+from the same Docker volume, and verifies that the second volume stays empty
+even though the new image contains a file at its mount destination. The fixture
+also repeats the bind release with unchanged content.
 
 **Verification status, 2026-12-07.** Both projects passed on a disposable
 Ubuntu 24.04 WSL daemon with Docker 27.5.1 and Compose v2.31.0. The Node service
@@ -151,6 +159,12 @@ container. This ran the Ubuntu worker and T23b against real Docker. A separate
 check promoted a Windows-generated archive in Ubuntu and verified file,
 directory and deployment paths containing spaces. A live Windows-to-Ubuntu
 SSH menu run and an interactive sudo run for T25d remain pending.
+
+**Empty-volume follow-up, 2026-12-08.** The disposable Ubuntu Docker fixture
+confirmed the v2 image contained the seed file, the app container was replaced,
+and the same named volume stayed empty. Docker inspection showed `NoCopy: true`
+on both reused mounts. The populated volume retained its value, the peer kept
+its container ID, and the verified backup matched the previous Compose file.
 
 ### Mount-free fixture for T25c acceptance
 

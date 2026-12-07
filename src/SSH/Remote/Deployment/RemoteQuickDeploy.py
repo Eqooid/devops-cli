@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 
 
@@ -103,8 +104,10 @@ def storage_model(model, project, local=False):
                         item.update(source='./' + source, bind={'create_host_path': False})
                     mounts.append(dict(Type='bind', Source=source, Target=target, ReadOnly=True))
                 else:
+                    options = item.get('volume', {})
                     require(item.get('type') == 'volume' and set(item) <= fields | {'volume'} and
-                            not item.get('volume') and isinstance(source, str) and source in volumes, 'UnsupportedVolumeMount')
+                            (not options or (not local and options == {'nocopy': True} and options['nocopy'] is True)) and
+                            isinstance(source, str) and source in volumes, 'UnsupportedVolumeMount')
                     used.add(source)
                     mounts.append(dict(Type='volume', Source=volumes[source], Target=target, ReadOnly=read_only))
             except Rejected as failure:
@@ -233,7 +236,28 @@ def validate_source(data, project=False):
 
 
 RUNTIME_FIELDS = {'image', 'ports', 'environment', 'restart', 'pull_policy', 'command', 'entrypoint',
-                  'working_dir', 'healthcheck'}
+                  'working_dir', 'healthcheck', 'container_name', 'shm_size'}
+
+
+def container_settings(settings):
+    details = {}
+    if 'container_name' in settings:
+        name = settings['container_name']
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]+', name):
+            raise Rejected('UnsupportedContainerSetting', ['container_name'])
+        details['ContainerName'] = name
+    if 'shm_size' in settings:
+        size = str(settings['shm_size'])
+        if not re.fullmatch(r'[0-9]{1,19}', size) or not 0 < int(size) <= 2**63 - 1:
+            raise Rejected('UnsupportedContainerSetting', ['shm_size'])
+        details['ShmSize'] = int(size)
+    return details
+
+
+def has_healthcheck(settings):
+    health = settings.get('healthcheck', {})
+    test = health.get('test')
+    return bool(test and test[0] != 'NONE' and not health.get('disable'))
 
 
 def validate_model(model, project, service, image=None, probe_port=None, project_mode=False):
@@ -257,7 +281,8 @@ def validate_model(model, project, service, image=None, probe_port=None, project
     require(len({b['Port'] for b in bindings}) == len(bindings), 'UnsupportedPortBinding')
     selected = next((b for b in bindings if not probe_port or str(b['Port']) == str(probe_port)), None)
     require(selected or (project_mode and not ports and not probe_port), 'UnsupportedPortBinding')
-    return dict(**(selected or {}), Image=reference, Bindings=bindings, ModelHash=digest(serialized(model)))
+    return dict(**(selected or {}), **container_settings(settings), Image=reference, Bindings=bindings,
+                ModelHash=digest(serialized(model)))
 
 
 def port_binding(port):
@@ -462,7 +487,7 @@ class Deployment:
         require(re.fullmatch(r"[A-Za-z0-9:-]{1,128}", daemon), 'InvalidDockerOutput')
         return dict(Uid=self.uid, Daemon=daemon)
 
-    def local_image(self, image):
+    def local_image(self, image, covered_volumes=()):
         try:
             fields = self.docker('image', 'inspect', '--format', '{{json .}}', '--', image, code='ImageLookupFailed')
         except Rejected as failure:
@@ -478,8 +503,17 @@ class Deployment:
             raise Rejected('InvalidImageOutput')
         require(isinstance(obj, dict) and isinstance(obj.get('Config'), dict) and
                 isinstance(obj.get('Id'), str) and re.fullmatch(IMAGE_ID, obj['Id']), 'InvalidImageOutput')
-        require(not obj['Config'].get('Volumes'), 'ImageDeclaresVolumes')
+        declared = obj['Config'].get('Volumes')
+        require(not declared or (isinstance(declared, dict) and set(declared) <= set(covered_volumes)), 'ImageDeclaresVolumes')
         return obj['Id']
+
+    def image_for_model(self, image, model, reference=None):
+        consumers = [row for row in model.get('Services', []) if row['Image'] == image]
+        covered = set.intersection(*({mount['Target'] for mount in row.get('Mounts', []) if mount['Type'] == 'volume'}
+                                     for row in consumers)) if consumers else set()
+        if covered:
+            return self.local_image(reference or image, covered)
+        return self.local_image(reference or image)
 
     def preflight(self):
         require(self.identity()['Daemon'] == self.request['ExpectedDaemon'], 'TargetIdentityChanged')
@@ -488,7 +522,7 @@ class Deployment:
             code = {'compose': 'ComposeMissing', 'image': 'ImageLookupFailed'}.get(args[0], 'DockerStateUnavailable')
             try:
                 if args[0] == 'image':
-                    return self.local_image(args[-1]), None
+                    return self.image_for_model(args[-1], self.request.get('Approved', {}).get('Model', {})), None
                 return self.docker(*args, code=code).decode('utf-8').strip(), None
             except Rejected as failure:
                 if str(failure) in SUDO_ERRORS:
@@ -532,6 +566,10 @@ class Deployment:
                     'project.working_dir': str(self.directory)}
         require(all(labels.get('com.docker.compose.' + key) == value for key, value in expected.items()), 'ProjectConflict')
         require(labels.get('com.docker.compose.project.config_files') in (str(self.active), '-'), 'ProjectConflict')
+        if model.get('ContainerName'):
+            require(container.get('Name') == '/' + model['ContainerName'], 'ContainerNameConflict')
+        if 'ShmSize' in model:
+            require(container.get('HostConfig', {}).get('ShmSize') == model['ShmSize'], 'RunningConfigurationMismatch')
         state = container.get('State')
         status = state.get('Status') if isinstance(state, dict) else None
         require(status in ('created', 'restarting', 'running', 'removing', 'paused', 'exited', 'dead'), 'InvalidDockerOutput')
@@ -613,8 +651,9 @@ class Deployment:
         identity = self.identity()
         if self.sudo_socket:
             self.sudo_access = 'VERIFIED'
-        model = self.config(data, self.request['Image'])
         previous = self.snapshot()
+        _, model = self.release_config(data, previous)
+        self.check_container_names(previous, model)
         if self.request.get('ProjectServices'):
             self.check_topology(previous, model)
             self.plan_storage(previous, model)
@@ -636,6 +675,42 @@ class Deployment:
             image_status = str(failure)
         require(self.identity() == identity, 'TargetIdentityChanged')
         return dict(Identity=identity, Model=model, Previous=previous, ImageStatus=image_status)
+
+    def check_container_names(self, previous, model):
+        prior_model = previous.get('Model', {})
+        prior = {row.get('Service', self.service): row.get('ContainerName')
+                 for row in prior_model.get('Services', [prior_model])} if prior_model else {}
+        runtime = previous.get('Runtime', {})
+        names = set()
+        for row in model.get('Services', [model]):
+            service, name = row.get('Service', self.service), row.get('ContainerName')
+            if service in prior and prior[service] != name:
+                raise Rejected('ContainerNameChangeBlocked', [service])
+            if name:
+                if name in names:
+                    raise Rejected('ContainerNameConflict', [service, name])
+                names.add(name)
+                existing = (runtime.get(service, {}) if self.request.get('ProjectServices') else runtime).get('Container')
+                ids = self.docker('container', 'ls', '-aq', '--no-trunc', '--filter', f'name=^/{re.escape(name)}$')
+                if ids.decode('ascii').splitlines() != ([existing] if existing else []):
+                    raise Rejected('ContainerNameConflict', [service, name])
+
+    def release_config(self, data, previous):
+        if (self.request.get('ProjectServices') and previous.get('Model', {}).get('Volumes') and
+                data.startswith(b'{')):
+            validate_source(data, project=True)
+            document = json.loads(data)
+            reused = set(previous['Model']['Volumes']).intersection(document.get('volumes', {}))
+            if reused:
+                for settings in document['services'].values():
+                    for mount in settings.get('volumes', []):
+                        if mount['type'] == 'volume' and mount['source'] in reused:
+                            mount['volume'] = {'nocopy': True}
+                protected = json.dumps(document, separators=(',', ':')).encode('ascii')
+                model = self.config(protected, self.request['Image'], volume_nocopy=reused)
+                model['InputHash'] = digest(data)
+                return protected, model
+        return data, self.config(data, self.request['Image'])
 
     def build_stage(self):
         token = self.request['Token']
@@ -722,7 +797,7 @@ class Deployment:
     def verify_image(self):
         identity = self.request['Approved']['Identity']
         require(self.identity() == identity, 'TargetIdentityChanged')
-        image_id = self.local_image(self.request.get('BuildImage', self.request['Image']))
+        image_id = self.image_for_model(self.request.get('BuildImage', self.request['Image']), self.request['Approved']['Model'])
         digests = self.request['BuildDigests']
         require(isinstance(digests, list) and 1 <= len(digests) <= 2 and image_id in digests, 'BuiltImageMismatch')
         require(self.identity() == identity, 'TargetIdentityChanged')
@@ -736,7 +811,7 @@ class Deployment:
                 any(row['Image'] == image and not row.get('ImageId') for row in rows), 'ImageReferenceMismatch')
         self.check_previous()
         try:
-            self.local_image(image)
+            self.image_for_model(image, approved['Model'])
         except Rejected as failure:
             if str(failure) != 'ImageUnavailable':
                 raise
@@ -751,8 +826,8 @@ class Deployment:
             immutable = image
         else:
             immutable = image.rsplit(':', 1)[0] + '@' + pulled
-        image_id = self.local_image(immutable)
-        require(self.local_image(image) == image_id, 'PulledImageMismatch')
+        image_id = self.image_for_model(image, approved['Model'], immutable)
+        require(self.image_for_model(image, approved['Model']) == image_id, 'PulledImageMismatch')
         require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
         return dict(ImageId=image_id)
 
@@ -794,10 +869,11 @@ class Deployment:
         approved = self.request['Approved']
         with self.lock():
             self.check_previous(ignore_stage=True)
-            if self.request.get('BindInputs'):
+            has_binds = bool(self.request.get('BindInputs'))
+            if has_binds or approved['Model'].get('InputHash'):
                 stage = self.stage.lstat()
                 require(stat.S_ISDIR(stage.st_mode) and stage.st_uid == self.uid and
-                        stat.S_IMODE(stage.st_mode) == 0o700, 'StagedBindMismatch')
+                        stat.S_IMODE(stage.st_mode) == 0o700, 'StagedBindMismatch' if has_binds else 'StagedFileUnavailable')
             previous = approved['Previous']
             if previous['Type'] == 'Update':
                 archive = Path(self.env['HOME']) / '.devops-cli-backups' / self.request['BackupId'] / 'archive' / 'files'
@@ -808,11 +884,12 @@ class Deployment:
                     matches = False
                 require(matches, 'BackupContentMismatch')
             try:
-                data = self.file_bytes(self.staged)
+                incoming = self.file_bytes(self.staged)
             except (OSError, Rejected):
                 raise Rejected('StagedFileUnavailable')
-            require(digest(data) == approved['Model']['FileHash'], 'StagedContentMismatch')
-            model = self.config(data, self.request['Image'])
+            require(digest(incoming) == approved['Model'].get('InputHash', approved['Model']['FileHash']), 'StagedContentMismatch')
+            data, model = self.release_config(incoming, previous)
+            self.check_container_names(previous, model)
             old = previous.get('Model', {})
             old_ports = {b['Port'] for b in old.get('Bindings', [old])} if old else set()
             for binding in model.get('Bindings', [model]):
@@ -828,6 +905,14 @@ class Deployment:
             if changed:
                 code = 'StagedImageChanged' if changed == ['ImageId'] else 'EffectivePlanChanged'
                 raise Rejected(code, changed)
+            if data != incoming:
+                with tempfile.NamedTemporaryFile(dir=self.stage, delete=False) as staged:
+                    try:
+                        staged.write(data)
+                        staged.close()
+                        os.replace(staged.name, self.staged)
+                    finally:
+                        Path(staged.name).unlink(missing_ok=True)
             if model.get('BindPlan') or model.get('Volumes'):
                 replacements = self.prepare_storage(model, previous)
                 self.check_previous(ignore_stage=True)
@@ -986,13 +1071,17 @@ class Deployment:
 
 
 class ProjectDeployment(Deployment):
-    def config(self, data, image=None):
+    def config(self, data, image=None, volume_nocopy=()):
         validate_source(data, project=True)
         effective = json.loads(self.compose('-', 'config', '--no-path-resolution', '--format', 'json',
                                             data=data, code='InvalidCompose'))
         volumes, mounts = storage_model(effective, self.project)
         requested = {row['Service']: row for row in self.request['ProjectServices']}
         services = effective['services']
+        if volume_nocopy:
+            require(all(item.get('volume', {}).get('nocopy') is True for settings in services.values()
+                        for item in settings.get('volumes', []) if item['type'] == 'volume' and item['source'] in volume_nocopy),
+                    'EffectivePlanChanged')
         if image:
             require(set(services) == set(requested), 'EffectivePlanChanged')
         hashes = {}
@@ -1005,6 +1094,8 @@ class ProjectDeployment(Deployment):
         for name, settings in sorted(services.items()):
             spec = requested[name] if image else {}
             row = validate_model(effective, self.project, name, spec.get('Image'), spec.get('ProbePort'), True)
+            if spec.get('DockerHealthOnly'):
+                require(has_healthcheck(settings) and not spec.get('VersionPath'), 'DockerHealthRequired')
             row.pop('ModelHash')
             for dep, options in settings.get('depends_on', {}).items():
                 require(dep in services and set(options) <= {'condition', 'required', 'restart'} and
@@ -1088,10 +1179,17 @@ class ProjectDeployment(Deployment):
             return {row['Service']: [mount for mount in row.get('Mounts', []) if mount['Type'] == 'volume']
                     for row in candidate.get('Services', []) if any(m['Type'] == 'volume' for m in row.get('Mounts', []))}
 
+        prior_volumes = old.get('Volumes', {})
         if previous['Type'] == 'Update':
-            require(volumes == old.get('Volumes', {}) and attachments(model) == attachments(old), 'VolumeTopologyChanged')
-        elif volumes:
-            existing = set(self.docker('volume', 'ls', '-q').decode().splitlines()) & set(volumes.values())
+            require(all(volumes.get(key) == name for key, name in prior_volumes.items()), 'VolumeTopologyChanged')
+            old_mounts, new_mounts = attachments(old), attachments(model)
+            old_services = {row['Service'] for row in old.get('Services', [])}
+            require(all(new_mounts.get(service) == old_mounts.get(service) for service in old_services) and
+                    all(mount['Source'] not in prior_volumes.values() for service in set(new_mounts) - old_services
+                        for mount in new_mounts[service]), 'VolumeTopologyChanged')
+        added = set(volumes.values()) - set(prior_volumes.values())
+        if added:
+            existing = set(self.docker('volume', 'ls', '-q').decode().splitlines()) & added
             if existing:
                 raise Rejected('UnexpectedVolume', sorted(existing))
 
@@ -1275,8 +1373,12 @@ class ProjectDeployment(Deployment):
         owners = {b['Port']: (s['Service'], b['HostIP']) for s in old for b in s['Bindings']}
         prior = {s['Service']: s for s in old}
         for row in model['Services']:
-            if row['Service'] in prior and row['Dependencies'] != prior[row['Service']]['Dependencies']:
-                raise Rejected('DependencyChangeBlocked', [row['Service']])
+            if row['Service'] in prior:
+                old_deps = prior[row['Service']]['Dependencies']
+                deps = row['Dependencies']
+                if (any(deps.get(name) != settings for name, settings in old_deps.items()) or
+                        (set(deps) - set(old_deps)) & set(prior)):
+                    raise Rejected('DependencyChangeBlocked', [row['Service']])
             for binding in row['Bindings']:
                 owner = (row['Service'], binding['HostIP'])
                 if owners.get(binding['Port'], owner) != owner:
@@ -1293,7 +1395,7 @@ class ProjectDeployment(Deployment):
             ref = row['Image']
             if ref not in cache:
                 try:
-                    cache[ref] = self.local_image(ref)
+                    cache[ref] = self.image_for_model(ref, model)
                 except Rejected as failure:
                     if not allow_missing or str(failure) != 'ImageUnavailable':
                         raise Rejected(str(failure), [s['Service'] for s in model['Services'] if s['Image'] == ref])
@@ -1308,6 +1410,7 @@ class ProjectDeployment(Deployment):
         checks = {s['Service']: s for s in self.request['ProjectServices']}
         old = {s['Service']: s for s in approved['Previous'].get('Model', {}).get('Services', [])}
         results = []
+        verified_runtime = {}
         with self.lock():
             require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
             require(digest(self.file_bytes(self.active)) == model['FileHash'], 'ActiveContentChanged')
@@ -1332,8 +1435,11 @@ class ProjectDeployment(Deployment):
                         require(prior['Container'] != runtime['Container'], 'BindConsumerNotRecreated')
                     elif old.get(name, {}).get('ConfigDigest') == row['ConfigDigest'] and prior.get('ImageId') == row['ImageId']:
                         require(prior == runtime, 'UnchangedContainerReplaced')
+                    verified_runtime[name] = runtime
                     result['DockerHealth'] = self.docker_health(container, lambda: (self.container() or {}).get(name))
-                    if row['Bindings']:
+                    if spec.get('DockerHealthOnly'):
+                        require(result['DockerHealth'] == 'healthy', 'DockerHealthFailed')
+                    elif row['Bindings']:
                         result['Health'] = probe(spec['HealthPath'], row['Port'])
                         require(result['Health']['Status'] == 'PASS', 'HttpHealthFailed')
                     if spec.get('VersionPath'):
@@ -1345,21 +1451,25 @@ class ProjectDeployment(Deployment):
             final = self.container() or {}
             require(set(final) <= set(checks), 'ProjectConflict')
             for row, result in zip(model['Services'], results):
-                if result['Status'] == 'PASS':
+                name = row['Service']
+                if name in verified_runtime:
                     try:
-                        item = final.get(row['Service'])
+                        item = final.get(name)
                         observed = super().running(item, row, row['ImageId'])
-                        require(all(result[k] == v for k, v in observed.items()), 'ServiceChangedDuringVerification')
-                        require(item['State'].get('Health', {}).get('Status', 'healthy') == 'healthy', 'DockerHealthFailed')
+                        require(observed == verified_runtime[name], 'ServiceChangedDuringVerification')
                     except Rejected as failure:
+                        verified_runtime.pop(name)
                         result.update(Status='FAIL', Reason=str(failure))
+                    else:
+                        if result['Status'] == 'PASS' and item['State'].get('Health', {}).get('Status', 'healthy') != 'healthy':
+                            result.update(Status='FAIL', Reason='DockerHealthFailed')
             if storage:
                 require(before == self.verify_storage(model, approved['Previous'], final), 'StorageStateChanged')
-                if all(result['Status'] == 'PASS' for result in results):
+                if len(verified_runtime) == len(model['Services']):
                     self.pending.unlink()
-                    return dict(Services=results, Storage=[dict(Service=row['Service'], **mount,
-                                Action=('Reused and verified' if mount['Source'] in before['VolumeState'] and
-                                        approved['Previous']['Type'] == 'Update' else 'Verified'))
+                    return dict(Services=results, StorageVerified=True, Storage=[dict(Service=row['Service'], **mount,
+                                Action=('Reused and verified' if mount['Source'] in approved['Previous'].get('VolumeState', {})
+                                        else 'Verified'))
                                 for row in model['Services'] for mount in row.get('Mounts', [])])
         return dict(Services=results)
 
@@ -1369,7 +1479,8 @@ class ProjectDeployment(Deployment):
             require(all(state['BindState'][source][field] == entry[field] for field in ('Hash', 'Kind', 'Bytes', 'Entries')),
                     'BindStateChanged')
         if previous['Type'] == 'Update':
-            require(state['VolumeState'] == previous.get('VolumeState', {}), 'VolumeIdentityUnverified')
+            require(all(state['VolumeState'].get(name) == value for name, value in previous.get('VolumeState', {}).items()),
+                    'VolumeIdentityUnverified')
         return state
 
 

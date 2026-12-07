@@ -17,6 +17,8 @@ import tempfile
 
 storage = runpy.run_path(str(Path(__file__).with_name('RemoteQuickDeploy.py')))
 Rejected = storage['Rejected']
+SECRET_KEY = re.compile('secret|token|passw|passwd|credential|auth|api_?key|private_?key|access_?key|proxy', re.I)
+VARIABLE = re.compile(r'(?<!\$)\$(?:\{)?([A-Za-z_][A-Za-z0-9_]*)')
 
 
 def checked_path(path, directory=False):
@@ -31,9 +33,9 @@ def checked_path(path, directory=False):
 def keys(mapping, allowed, field):
     if not isinstance(mapping, dict):
         raise ValueError(f'{field} must be a mapping.')
-    for key in mapping:
-        if key not in allowed:
-            raise ValueError(f'Unsupported Compose setting {field}.{key}.')
+    unsupported = [f'Unsupported Compose setting {field}.{key}.' for key in mapping if key not in allowed]
+    if unsupported:
+        raise ValueError(' '.join(unsupported))
 
 
 def reject_file_reference(field, value):
@@ -65,8 +67,14 @@ def read_source(data):
     keys(source, {'services', 'version', 'name', 'volumes'}, 'project')
     storage['volume_definitions'](source.get('volumes', {}))
     services = source['services']
+    errors = []
     for name, settings in services.items():
-        validate_service_source(name, settings)
+        try:
+            validate_service_source(name, settings)
+        except ValueError as error:
+            errors.append(str(error))
+    if errors:
+        raise ValueError(' '.join(errors))
     if len({name.lower() for name in services}) != len(services):
         raise ValueError('Compose service names must be distinct regardless of case.')
     return list(services)
@@ -112,8 +120,7 @@ def validate_service_source(name, settings):
         for key in ('env_file', 'extends', 'label_file'):
             if key in settings:
                 reject_file_reference(f'{field}.{key}', settings[key])
-    keys(settings, {'build', 'image', 'ports', 'restart', 'pull_policy', 'environment', 'working_dir',
-                    'command', 'entrypoint', 'healthcheck', 'volumes', 'depends_on'}, field)
+    keys(settings, storage['RUNTIME_FIELDS'] | {'build', 'volumes', 'depends_on'}, field)
     if isinstance(settings.get('build'), dict):
         keys(settings['build'], {'context', 'dockerfile', 'args'}, field + '.build')
     for label, values in [('environment', settings.get('environment', {})),
@@ -123,8 +130,34 @@ def validate_service_source(name, settings):
         if not isinstance(values, dict):
             raise ValueError(f'{field}.{label} must contain explicit non-secret values.')
         for key, value in values.items():
-            if value is None or re.search('secret|token|passw|passwd|credential|auth|api_?key|private_?key|access_?key|proxy', str(key), re.I):
-                raise ValueError(f'{field}.{label}.{key} requires an explicit non-secret setting.')
+            if SECRET_KEY.search(str(key)):
+                if label != 'environment' or not re.fullmatch(r'\$\{[A-Za-z_][A-Za-z0-9_]*\}', str(value)):
+                    raise ValueError(f'{field}.{label}.{key} must reference a variable from the project .env file.')
+            elif value is None:
+                raise ValueError(f'{field}.{label}.{key} requires an explicit value.')
+    for key, value in settings.items():
+        if key != 'environment' and any(SECRET_KEY.search(match) for match in VARIABLE.findall(str(value))):
+            raise ValueError(f'{field}.{key} must keep credential variables in service environment settings.')
+
+
+def project_env(path):
+    env_path = path.parent / '.env'
+    if not os.path.lexists(env_path):
+        return None
+    checked_path(env_path)
+    with env_path.open('rb') as stream:
+        data = stream.read(65537)
+    if len(data) > 65536:
+        raise ValueError('The project .env file exceeds 64 KiB.')
+    for assignment in data.decode('utf-8-sig').splitlines():
+        match = re.match(r'^\s*(?:export\s+)?([\w.-]+)\s*(?:[=:]|$)', assignment)
+        if match and match[1].startswith(('COMPOSE_', 'DOCKER_')):
+            raise ValueError(f'The project .env cannot change Compose or Docker controls ({match[1]}).')
+    return data
+
+
+def env_hash(data):
+    return 'absent' if data is None else hashlib.sha256(data).hexdigest()
 
 
 def health_suggestions(check):
@@ -158,15 +191,16 @@ def resolve(path, project, tag=None):
     if not 0 < len(data) <= 65536:
         raise ValueError('Use a Compose file of 1 to 65536 bytes.')
     names = read_source(data)
+    dotenv = project_env(path)
     docker = shutil.which('docker')
     if not docker:
         raise ValueError('Install the local Docker Compose v2 client for Compose discovery.')
     with tempfile.TemporaryDirectory() as temp:
-        empty = Path(temp, 'empty.env')
-        empty.touch()
+        env_file = Path(temp, 'project.env')
+        env_file.write_bytes(dotenv or b'')
         env = {key: os.environ[key] for key in ('SYSTEMROOT', 'PATH', 'PROGRAMFILES', 'PROGRAMDATA') if key in os.environ}
         env.update(DOCKER_CONFIG=temp, COMPOSE_DISABLE_ENV_FILE='1')
-        cmd = [docker, 'compose', '--env-file', str(empty), '--project-directory', str(path.parent),
+        cmd = [docker, 'compose', '--env-file', str(env_file), '--project-directory', str(path.parent),
                '--project-name', project, '--file', '-', 'config', '--no-path-resolution', '--format', 'json']
         result = subprocess.run(cmd, cwd=temp, env=env, input=data, capture_output=True, timeout=30)
     diagnostic = result.stderr.decode('utf-8', 'replace')
@@ -174,7 +208,7 @@ def resolve(path, project, tag=None):
     if missing:
         field = re.search(r'interpolating (services\.[\w.-]+)', diagnostic)
         raise ValueError(f'{field[1] if field else "project"}: missing Compose variable {missing[1] or missing[2]}. '
-                         'Supply a value or a default in the file.')
+                         'Supply a value in the project .env or a Compose default.')
     if result.returncode:
         # Native diagnostics can include literal environment values or an operator-provided error string.
         if re.search(r"compose.*(?:not a docker command|unknown command)|unknown (?:flag|shorthand flag)", diagnostic, re.I):
@@ -217,11 +251,16 @@ def resolve(path, project, tag=None):
         raise ValueError('The resolved deployment exceeds the 64 KiB Compose limit.')
     return dict(**(entries[0] if len(entries) == 1 else {}), Services=entries, Blockers=blockers,
                 BindInputs=binds, Storage=bool(binds or volumes), SourceHash=hashlib.sha256(data).hexdigest(),
+                EnvironmentHash=env_hash(dotenv),
                 Runtime=None if blockers else base64.b64encode(runtime).decode())
 
 
 def resolve_service(path, name, service, tag, blockers):
     service.pop('networks')  # Only the implicit default network was admitted above.
+    try:
+        storage['container_settings'](service)
+    except Rejected as failure:
+        raise ValueError(f'{name}.{failure.changed[0]} has an invalid value.') from None
     build = service.pop('build', None)
     settings = {}
     if build:
@@ -261,7 +300,8 @@ def resolve_service(path, name, service, tag, blockers):
         if key in summary:
             summary[key] = sorted(summary[key]) if key == 'environment' else '(configured)'
     return dict(Service=name, Image=service.get('image'), Ports=ports, Build=settings, Summary=summary,
-                Health=health_suggestions(service.get('healthcheck', {})))
+                Health=health_suggestions(service.get('healthcheck', {})),
+                DockerHealth=storage['has_healthcheck'](service))
 
 
 def candidates(folder):
@@ -289,7 +329,9 @@ def candidates(folder):
 if __name__ == '__main__':
     try:
         import yaml
-        if sys.argv[1] == '--binds':
+        if sys.argv[1] == '--env-snapshot':
+            result = dict(EnvironmentHash=env_hash(project_env(Path(sys.argv[2]))))
+        elif sys.argv[1] == '--binds':
             result = dict(BindInputs=bind_inputs(Path(sys.argv[2]), json.loads(base64.b64decode(sys.argv[3])), *sys.argv[4:]))
         else:
             result = candidates(Path(sys.argv[2])) if sys.argv[1] == '--candidates' else resolve(Path(sys.argv[1]), sys.argv[2], *sys.argv[3:])

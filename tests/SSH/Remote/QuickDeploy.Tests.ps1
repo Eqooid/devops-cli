@@ -201,6 +201,24 @@ Describe 'Quick Deploy orchestration' {
         ($script:steps -join ',') | Should Match 'confirm,inspect,Create,Verify,backup_binds$'
     }
 
+    It 'stops before remote changes when the project dotenv changes during approval' {
+        [IO.File]::WriteAllText($script:quickPlan.ComposeFile, $script:v1Compose.Replace(':v1', ':v2'))
+        $script:dotenv = Join-Path $TestDrive '.env'
+        [IO.File]::WriteAllText($script:dotenv, 'FEATURE=before')
+        try {
+            $result = Invoke-QuickDeploy selected $script:quickPlan {
+                param($preview)
+                $script:preview = $preview
+                [IO.File]::WriteAllText($script:dotenv, 'FEATURE=after')
+                $true
+            }
+            $result.Stage | Should Be 'Recheck'
+            $result.Reason | Should Match '\.env changed'
+            $script:preview.EnvironmentFile | Should Be $script:dotenv
+            ($script:steps -join ',') | Should Be 'inspect,preflight'
+        } finally { [IO.File]::Delete($script:dotenv) }
+    }
+
     Context 'Multi-service deployment' {
         BeforeEach {
             $fixture = Join-Path $root 'tests/fixtures/t25c'
@@ -1068,6 +1086,37 @@ services:
             $message = try { Get-QuickDeployLocalModel @($file, 'stable'); '' } catch { $_.Exception.Message }
             $message | Should Match $fixture.Error
         }
+    }
+
+    It 'resolves dotenv, fixed names and shared memory without displaying runtime credentials' {
+        $dotenv = Join-Path $script:folder '.env'
+        [IO.File]::WriteAllText($dotenv, "RELEASE=v2`nDB_PASSWORD=fixture-private-value`n")
+        try {
+            $file = Join-Path $script:folder 'production.yaml'
+            $text = @'
+services:
+  gateway:
+    image: fixture/app:${RELEASE}
+    container_name: fixture-gateway
+    shm_size: 128m
+    ports: ["127.0.0.1:8080:80"]
+    environment:
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    healthcheck:
+      test: ["CMD", "true"]
+'@
+            [IO.File]::WriteAllText($file, $text)
+            $model = Get-QuickDeployLocalModel @($file, 'stable')
+            $model.Image | Should Be 'fixture/app:v2'
+            $model.Summary.container_name | Should Be 'fixture-gateway'
+            $model.Summary.shm_size | Should Be 134217728
+            $model.DockerHealth | Should Be $true
+            ($model.Summary | ConvertTo-Json) | Should Not Match 'fixture-private-value'
+            $runtime = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($model.Runtime)) | ConvertFrom-Json
+            $runtime.services.gateway.environment.POSTGRES_PASSWORD | Should Be 'fixture-private-value'
+            [IO.File]::WriteAllText($dotenv, 'COMPOSE_PROFILES=other')
+            { Get-QuickDeployLocalModel @($file, 'stable') } | Should Throw 'cannot change Compose or Docker controls'
+        } finally { [IO.File]::Delete($dotenv) }
     }
 
     It 'discovers read-only file and directory mounts and disables implicit host-directory creation' {

@@ -19,10 +19,23 @@ and leaves its named volume on the disposable daemon.
 
 ```bash
 docker pull node:24-bookworm-slim
-printf 'FROM node:24-bookworm-slim\nLABEL t25d.release=second\n' | docker build -t devops-t25d-node:v2 -
+printf 'FROM node:24-bookworm-slim\nRUN mkdir -p /t25d-empty && echo image seed > /t25d-empty/seed.txt\n' | docker build -t devops-t25d-node:v2 -
 DEVOPS_T25D_LIVE=1 DEVOPS_T25D_IMAGE=node:24-bookworm-slim DEVOPS_T25D_IMAGE_V2=devops-t25d-node:v2 \
   python3 -B tests/SSH/Remote/QuickDeployWorker.Tests.py src/SSH/Remote/Deployment/RemoteQuickDeploy.py
 ```
+
+To also exercise adding PostgreSQL to an existing project, cache
+`postgres:17-alpine` on the same disposable daemon and add
+`DEVOPS_QUICK_DEPLOY_POSTGRES_IMAGE=postgres:17-alpine` to the test command.
+That scenario starts with two app services, adds a PostgreSQL service and a
+named volume, and checks that a row survives the next update. It also verifies
+`.env` interpolation, Docker-only health for the database, the fixed container
+name, and the shared-memory setting.
+
+On 2026-12-08, the PostgreSQL scenario passed on disposable Ubuntu 24.04 WSL
+with Docker 27.5.1 and Compose v2.31.0. The API container was replaced, the
+unchanged peer kept its container ID, and the PostgreSQL row remained readable
+from the same volume after the update.
 
 ## T25a Deployment Profiles
 

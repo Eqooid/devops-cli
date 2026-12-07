@@ -54,8 +54,9 @@ At **Local Compose project folder or file**, paste a Windows path. Spaces and
 matching surrounding quotes are supported. Folder discovery checks the
 immediate directory for standard, versioned and custom YAML entry files.
 Choose the exact file in the selector when several appear. A single file is
-used for each run. Automatic override merging and implicit `.env` loading
-are disabled. You can enter an explicit path to a custom file in a subfolder.
+used for each run. Quick Deploy reads `.env` beside the selected Compose file
+for interpolation. Automatic override merging stays disabled. You can enter
+an explicit path to a custom file in a subfolder.
 Saving a profile records the resolved filename.
 
 Use a UTF-8 file up to 64 KiB with long-running services and fixed IPv4 TCP port
@@ -80,15 +81,25 @@ services, enter an explicit release tag. The runtime configuration contains
 that same tag. The remote build remains subject to image inspection and approval.
 
 The service can specify a command, entrypoint, working directory, restart
-policy, inline non-secret environment, healthcheck and `pull_policy: never`.
+policy, environment, healthcheck, `shm_size`, and `pull_policy: never`.
+Quick Deploy accepts fixed container names if they are available on the daemon
+or already belong to the expected service. Keep fixed names stable on updates.
 A simple HTTP curl or wget healthcheck can suggest a path on the selected port.
 A saved health path takes precedence. Supply a health path if it cannot be
 inferred. Enter the expected response yourself for an optional version probe.
 
-Use file-local interpolation defaults for required values. Quick Deploy
-identifies unresolved variables and unsupported settings before approval.
-Use an image without an image-level `VOLUME` declaration. Env files, includes,
-YAML aliases, custom networks and external resources are outside this workflow.
+Use the project `.env` or Compose interpolation defaults for required values.
+For credentials, put the value in `.env` and reference it in the service's
+`environment`, for example `POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}`. The
+preview shows the `.env` path and keeps environment values out of its display.
+The resolved runtime Compose file and its backups contain the application
+environment. Treat both as sensitive and restrict access to the deploy account.
+Exclude `.env` from any build context using `.dockerignore`.
+
+For an image with image-level `VOLUME` declarations, cover each destination
+with a project-scoped named volume on every consuming service. Service-level
+`env_file`, includes, YAML aliases, custom networks and external resources are
+outside this workflow.
 
 ## Mount project files and persist application data
 
@@ -131,8 +142,12 @@ volumes:
 - **Named volumes.** Compose creates `<project>_<volume-key>` on the first
   deployment. Updates verify its Docker identity, Compose ownership and service
   attachments, then reuse it under the same project name. Keep the volume keys,
-  targets and service attachments stable. Missing or conflicting volumes block
-  the deploy. External volumes, custom names, drivers, driver options,
+  targets and service attachments stable. You can add fresh named volumes for
+  newly added services. Missing or conflicting volumes block
+  the deploy. Quick Deploy sets `volume.nocopy: true` on reused mounts so a
+  replacement image cannot populate an existing empty volume. The first update
+  that adds this setting can recreate services that consume those volumes.
+  External volumes, custom names, drivers, driver options,
   anonymous volumes and volume topology changes require a separate workflow.
 - **Update backups.** The backup contains the previous active `compose.yaml`
   in the T23b archive and the old bind files and trees being replaced in `binds/`
@@ -150,11 +165,15 @@ built by another service. Multiple build definitions for the same tag must
 agree on the context, Dockerfile and build arguments. Reused ports must
 belong to the same service and retain the host address. Service removal,
 changes to existing dependencies, Compose profiles and replicas are blocked.
+An existing service can add a dependency on a newly added service.
 Services can use the implicit default network and
 required `depends_on` dependencies with `service_started` or `service_healthy`.
 
 For each service with published ports, select one port and enter its required
-HTTP health path and optional version check. A service without published
+HTTP health path and optional version check. If a service declares a Docker
+health check, enter `-` at the HTTP health prompt to require Docker health
+instead. This works for services such as PostgreSQL with TCP-only ports.
+A service without published
 ports receives running-container and image checks. Docker health is checked
 when available. The preview lists each service, previous container, intended
 image and build action. Approve once for the project. A verified backup of
@@ -256,7 +275,9 @@ backup and any unconfirmed staging path in the report. The target's
 `.devops-quick-storage-pending` marker blocks another deployment after an
 unconfirmed storage apply. Inspect the current configuration, mount sources,
 containers, volumes and retained backup before resolving the marker and
-retrying. T26 covers the recovery workflow.
+retrying. When Quick Deploy confirms the storage and running containers but a
+health or version probe fails, correct the probe or service and retry through
+Quick Deploy. T26 covers the recovery workflow.
 
 See the [T25 task and live acceptance steps](../T25-QUICK-DEPLOY.md).
 
