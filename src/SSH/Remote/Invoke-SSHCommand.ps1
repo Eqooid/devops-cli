@@ -66,7 +66,7 @@ function Invoke-SSHCommand {
     }
     if ($QuickDeployTerminal -and ($BatchMode -or $LogInspection -or $LogInspectionSudo -or $NoRemoteTerminal -or $StreamAction -or
         $HostAlias -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9._-]*\z' -or
-        $Command -cnotmatch "\Atimeout --foreground --kill-after=3s (?:900|7200)s bash -c 'source <\(printf %s [A-Za-z0-9+/=]+ \| base64 -d \| gzip -dc\)'\z")) {
+        $Command -cnotmatch "\Atimeout --foreground --kill-after=3s (?:900|7200)s bash -c 'source <\(printf %s [A-Za-z0-9+/=]+ \| base64 -d \| gzip -dc\)' devops-quick [A-Za-z0-9+/=]+ [A-Za-z0-9+/=]+\z")) {
         throw 'Invalid Quick Deploy SSH terminal request.'
     }
     if ($PrepareAuthentication -and -not $BatchMode) { Initialize-SSHAuthentication -HostAlias $HostAlias }

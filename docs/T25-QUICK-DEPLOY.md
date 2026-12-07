@@ -13,6 +13,9 @@ strict host-key checking, the saved profile, and the existing interactive or
 batch path. The worker uses Python 3, already required by T22 and T23 on Ubuntu,
 and the existing Linux and Docker tools.
 
+The steps in this section describe the original single-service, mount-free
+path. Single services with storage use the project verifier described below.
+
 ```powershell
 . ./devops.ps1
 $plan = @{
@@ -81,58 +84,73 @@ password prompt in the original terminal. That run cancelled at the prompt,
 before authentication or deployment confirmation. The demo's `/health` passed
 afterward and `/version` still returned `v1`.
 
-### T25b runtime mount verification
+### T25d bind mounts and named volumes
 
-Verified against T25b commit `2f82d09` with Docker Compose
-v2.31.0-desktop.2. The user guide explicitly excludes runtime mounts.
+The selected Compose file's parent is the Windows project directory. The local
+reader resolves the effective model with path resolution disabled, validates
+the mount declarations, and writes project-relative bind sources into the
+self-contained runtime document. The Ubuntu worker uses the approved target
+as its Compose project directory for inspection, staging validation and apply.
+The published runtime document sets `bind.create_host_path: false`, including
+for short-syntax mounts.
 
-| Layout | Native Compose config | T25b Quick Deploy |
-| --- | --- | --- |
-| `./server.js:/app/server.js:ro` | Reports type `bind`, source `./server.js` with path resolution disabled, target `/app/server.js`, and `read_only: true`. | Unsupported. Discovery identifies the source and target and returns no runtime document. The existing Node fixture asserts this. |
-| `./assets:/app/assets:ro` | Reports a read-only bind with a relative source. | Unsupported. The same discovery blocker applies to the directory. |
-| `data:/app/data` with a top-level `volumes: {data: {}}` declaration | Reports type `volume` and source `data`. | Unsupported. Discovery rejects `project.volumes`, and the worker rejects a Docker volume labeled for the project during snapshot. |
+The preview shows what each service mounts and which remote paths will be
+created, reused or replaced. Quick Deploy checks the reviewed local tree again
+after confirmation and before apply. It uploads the reviewed files and
+directory entries via T22 to private staging and independently checks the
+Ubuntu copy. Promotion runs under the deployment lock after checking the
+previous state and backup. A replaced bind source requires a new container
+for each consumer. Unchanged services keep their containers.
 
-The local resolver accepts the bind syntax for discovery, then blocks both
-bind cases before transfer. The menu stops when the resolver reports a
-blocker. The Ubuntu worker independently rejects mounts in both the input
-document and effective model, and requires the running container's mount
-list to be empty. [Local resolver](../src/SSH/Remote/Deployment/ResolveQuickDeployCompose.py) ·
-[Menu](../src/SSH/Remote/Show-DeploymentMenu.ps1) ·
-[Ubuntu worker](../src/SSH/Remote/Deployment/RemoteQuickDeploy.py)
+Image-only projects can also deploy when the requested registry image is
+missing on Ubuntu. The confirmation shows the planned pull. After approval,
+the worker pulls on the verified daemon, inspects the registry digest and
+matches it to the requested reference before any backup or apply.
 
-For supported plans, the runtime T22 transfer sends only the Compose document
-to `<target>/.devops-quick-<token>/compose.yaml`. The worker checks the staged
-bytes and effective model, publishes `<target>/compose.yaml`, and runs Compose
-with `--project-directory <target>`. An optional upload of a Docker build
-context goes to separate staging for the image build. Build staging does not
-publish individual source files into the deployment directory.
-[Transfer and orchestration](../src/SSH/Remote/Invoke-QuickDeploy.ps1) ·
-[Staging and apply](../src/SSH/Remote/Deployment/RemoteQuickDeploy.py)
+For a storage update, T23b creates and independently verifies a regular-file
+archive of the previous active Ubuntu `compose.yaml`. A supplemental
+`binds/` tree under the same backup ID contains each active bind file or
+directory being replaced. It includes empty directories. The worker reads
+it back and compares it against the reviewed previous tree before deployment
+staging and again before promotion. The backup path is separate from the
+active deployment and its staging. Backup Management's Verify and Test
+Restore cover the T23b archive. The Quick Deploy worker verifies `binds/`.
 
-For example, a relative bind under target `/srv/quick-deploy-demo` would need
-the regular file `/srv/quick-deploy-demo/server.js` to appear as
-`/app/server.js` with write access disabled. T25b sends no file to that path
-and starts no container from this plan. The relative source and read-only flag
-were observed only in Compose config output. Live Ubuntu mount behavior is
-unverified.
+For named volumes, first deploy checks that the planned Docker names are
+unused. Updates check the previous project's volume names, local driver,
+Compose ownership labels, creation time, mountpoint and container attachments.
+Volume declarations and their service attachment mapping stay stable across
+releases. The worker checks the same identity and actual container mount
+destinations after apply. Deployment, failure handling and staging cleanup do
+not remove volumes. The archive does not include named-volume contents.
 
-### Update backup coverage
+A storage operation creates `.devops-quick-storage-pending` under the target
+before promoting files or applying services. Successful verification removes
+it. An unconfirmed operation retains the backup and blocks subsequent deploys
+until the operator has checked the active configuration, mounted files,
+containers and volumes and resolved the marker. Automatic rollback is T26.
 
-In a supported image-based update, Quick Deploy selects the previous remote
-`compose.yaml` as the sole backup source. T23b creates the backup and then
-independently verifies the published archive. Either failure stops the update
-before deployment staging. Under the deployment lock, the worker compares the
-archived file's SHA-256 with the approved previous file's digest before
-replacing the active file. The Quick Deploy orchestration and worker tests
-exercise the ordering, backup failures, and mismatched archived bytes.
-The Ubuntu backup fixture also compares the archived bytes with the source
-files and rejects a corrupted copy on independent verification.
-[Orchestration tests](../tests/SSH/Remote/QuickDeploy.Tests.ps1) ·
-[Quick Deploy worker tests](../tests/SSH/Remote/QuickDeployWorker.Tests.py) ·
-[Backup worker fixture](../tests/SSH/Remote/RemoteBackupWorker.Tests.sh)
+#### Disposable Docker acceptance
 
-T25b has no supported update that overwrites a bind-mounted file. Its backup
-verification covers the previous Compose document only.
+Run the [T25d worker acceptance fixture](developer/testing.md#t25d-compose-storage)
+on a local Ubuntu daemon. It mounts the Node fixture's `server.js` and a directory
+with spaces in its name, updates both, and checks the HTTP response, read-only
+mounts, unchanged peer and previous bytes in the verified backup. A second
+project writes a value to a named volume, updates the consuming image, and
+checks that the new container can still read the value from the same Docker
+volume. The fixture also repeats the bind release with unchanged content.
+
+**Verification status, 2026-12-07.** Both projects passed on a disposable
+Ubuntu 24.04 WSL daemon with Docker 27.5.1 and Compose v2.31.0. The Node service
+served `v1`, then `v2-new` from the updated file and directory mount. Both mounts
+rejected writes, the peer container kept its ID, and the repeated release kept
+both container IDs. The verified backup held the previous Compose bytes and
+bind inputs, including an empty directory. The storage fixture kept the same
+volume identity and read the persisted test value after replacing the app
+container. This ran the Ubuntu worker and T23b against real Docker. A separate
+check promoted a Windows-generated archive in Ubuntu and verified file,
+directory and deployment paths containing spaces. A live Windows-to-Ubuntu
+SSH menu run and an interactive sudo run for T25d remain pending.
 
 ### Mount-free fixture for T25c acceptance
 

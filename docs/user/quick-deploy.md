@@ -7,8 +7,8 @@ previously saved deployment inputs. Keep the target directory, project
 name and existing service names when selecting the next release. An update that
 reuses the current host port keeps the current published IPv4 address. A
 different port must be free. The selected account needs access to the local Docker
-socket and Docker Compose tooling. Quick Deploy reuses a verified cached image
-or offers to upload a local context and build a missing tag on Ubuntu.
+socket and Docker Compose tooling. Quick Deploy reuses a verified cached image,
+builds from a configured context, or pulls a missing registry image on Ubuntu.
 
 ## Save and reuse deployment profiles
 
@@ -87,9 +87,59 @@ inferred. Enter the expected response yourself for an optional version probe.
 
 Use file-local interpolation defaults for required values. Quick Deploy
 identifies unresolved variables and unsupported settings before approval.
-Use a self-contained stateless image without a declared `VOLUME`. Runtime
-mounts, env files, includes, YAML aliases, custom networks and external resources are outside this workflow. A service that mounts
-its application source must package that source in its image for deployment.
+Use an image without an image-level `VOLUME` declaration. Env files, includes,
+YAML aliases, custom networks and external resources are outside this workflow.
+
+## Mount project files and persist application data
+
+Declare storage in the selected Compose file. Quick Deploy derives the storage
+plan for both menu entries and shows the consuming service, source, container
+target and planned action before the single approval.
+
+```yaml
+services:
+  web:
+    image: example/demo:v1
+    ports:
+      - '127.0.0.1:8080:8080'
+    volumes:
+      - './server.js:/app/server.js:ro'
+      - type: bind
+        source: './public assets'
+        target: /app/assets
+        read_only: true
+      - data:/app/data
+volumes:
+  data: {}
+```
+
+- **Bind files and directories.** Sources are relative to the selected Compose
+  file's folder. Quote entries containing spaces. Quick Deploy transfers the
+  reviewed tree, including empty directories, to the same relative path under
+  the Ubuntu target. It disables implicit host-path creation. Paths use letters,
+  digits, spaces, dots, underscores, hyphens, parentheses or `+`, with `/` as the
+  separator. The total limit is 128 MiB and 4096 entries. Absolute paths,
+  traversal, links, junctions, special files, overlapping bind sources and
+  protected deployment paths are blocked. Multiple services can use the same
+  source. Use directories containing only files intended for deployment. Keep
+  credentials out of the selected inputs.
+- **Updates.** Quick Deploy checks the staged file types and bytes before
+  promotion and checks the active paths again before any changes. It recreates
+  consumers of replaced bind files or directories and verifies that unchanged
+  services keep their containers. An existing bind source keeps its file or
+  directory type. An unowned existing destination blocks the update.
+- **Named volumes.** Compose creates `<project>_<volume-key>` on the first
+  deployment. Updates verify its Docker identity, Compose ownership and service
+  attachments, then reuse it under the same project name. Keep the volume keys,
+  targets and service attachments stable. Missing or conflicting volumes block
+  the deploy. External volumes, custom names, drivers, driver options,
+  anonymous volumes and volume topology changes require a separate workflow.
+- **Update backups.** The backup contains the previous active `compose.yaml`
+  in the T23b archive and the old bind files and trees being replaced in `binds/`
+  under the same backup ID. Quick Deploy independently compares both with the
+  reviewed previous state before applying changes. Named-volume contents are
+  outside Quick Deploy backup and restore. Backup Management verifies its
+  Compose archive. Quick Deploy verifies the supplemental `binds/` tree.
 
 ## Deploy several services together
 
@@ -99,16 +149,16 @@ project and groups builds by image reference. A service can use an image
 built by another service. Multiple build definitions for the same tag must
 agree on the context, Dockerfile and build arguments. Reused ports must
 belong to the same service and retain the host address. Service removal,
-changes to existing dependencies, Compose profiles, replicas and runtime
-volumes are blocked. Services can use the implicit default network and
+changes to existing dependencies, Compose profiles and replicas are blocked.
+Services can use the implicit default network and
 required `depends_on` dependencies with `service_started` or `service_healthy`.
 
 For each service with published ports, select one port and enter its required
 HTTP health path and optional version check. A service without published
 ports receives running-container and image checks. Docker health is checked
 when available. The preview lists each service, previous container, intended
-image and build action. Approve once for the project. A verified archive of
-the active remote Compose file gates updates. After apply, inspect the
+image and build action. Approve once for the project. A verified backup of
+the active configuration and replaced bind inputs gates updates. After apply, inspect the
 per-service IDs and probe results. If the run reports partial or uncertain
 state, inspect the active configuration, containers and backup before retrying.
 The [two-release acceptance fixture](../T25-QUICK-DEPLOY.md#mount-free-fixture-for-t25c-acceptance)
@@ -117,14 +167,14 @@ changes only the API image.
 ## Build an image on Ubuntu
 
 The build uses Docker Buildx on the verified Ubuntu Docker daemon. A cached
-image needs no build settings. A missing image must have an explicit tag.
-A failed SSH, sudo or Docker lookup blocks the run.
+image needs no build settings. A build needs an explicit tag. A failed SSH,
+sudo or Docker lookup blocks the run.
 
 When a tag is confirmed missing and no build settings are configured, Quick Deploy
 looks for `Dockerfile` beside the selected Compose file. If found, it uses that
-folder as the build context and displays it for deployment approval. Otherwise,
-supply a local context directory and the
-Dockerfile path relative to it, such as `Dockerfile` or `docker/demo.Dockerfile`.
+folder as the build context and displays it for deployment approval. To use a
+different context, declare it in Compose or edit the saved profile. The
+Dockerfile path is relative to the context, such as `docker/demo.Dockerfile`.
 Enter optional non-secret `NAME=value` arguments separated by spaces, such as
 `APP_VERSION=v2`. Use a context containing only files meant for the build.
 Exclude credentials and local metadata with `.dockerignore`. A
@@ -140,6 +190,13 @@ Quick Deploy uses private staging outside the deployment directory and reports
 unconfirmed cleanup. If preparation fails, the active Compose file and
 running service are untouched. A completed build can leave its image in the
 cache if a later deployment step fails.
+
+An image-only service such as the Node bind-mount demo can use a registry image
+without a Dockerfile. When the tag or digest is missing and no local build is
+configured, the preview shows **PENDING PULL**. After the same deployment
+approval, Quick Deploy pulls the reference on Ubuntu and verifies the returned
+digest and local image ID before backup, staging or Compose apply. For a
+private registry, Docker on the selected Ubuntu account needs registry access.
 
 ## Run the deployment
 
@@ -161,10 +218,11 @@ cache if a later deployment step fails.
    arguments. Quick Deploy publishes a self-contained Compose document
    rendered from the selected file. Update detection uses the existing remote
    project and running service. The backup must match the previous active
-   file's SHA-256 digest. Changes to reviewed inputs require a fresh review.
+   file's SHA-256 digest and the reviewed content of each bind input being
+   replaced. Changes to reviewed inputs require a fresh review.
    Choosing `n` or returning from server selection ends the action before any
    deployment writes. On updates, the verified backup ID identifies the
-   snapshot of the previous `compose.yaml` in Backup Management.
+   snapshot of the previous `compose.yaml` and any replaced bind inputs.
 
 If Ubuntu denies the SSH account access to the verified local Docker socket,
 Quick Deploy offers **Retry Docker operations with sudo? [y/N]**. Enter `y` to
@@ -185,14 +243,20 @@ requires an HTTP 2xx response. The optional version check requires HTTP 2xx and
 an exact UTF-8 body match after trailing CR and LF are removed. Each probe
 allows up to five attempts, with up to three seconds per request and one second
 between failed attempts. The report shows the response status, attempt count,
-and version match result. These checks establish readiness from the target's
-loopback interface.
+and version match result. The storage result confirms the actual container
+mount targets and read-only flags. It reports named-volume reuse once the
+same volume identity and attachment are confirmed. The HTTP checks establish
+readiness from the target's loopback interface.
 
 On failure, use the failed stage, last verified state, previous image ID, and
 backup ID in the report to inspect the target. A disconnected session can leave
-the new `compose.yaml` published while the workload state is unconfirmed. Quick
-Deploy attempts a read-only observation and keeps the backup and any
-unconfirmed staging path in the report. T26 covers the recovery workflow.
+the new `compose.yaml` or bind inputs published while the workload state is
+unconfirmed. Quick Deploy attempts a read-only observation and keeps the
+backup and any unconfirmed staging path in the report. The target's
+`.devops-quick-storage-pending` marker blocks another deployment after an
+unconfirmed storage apply. Inspect the current configuration, mount sources,
+containers, volumes and retained backup before resolving the marker and
+retrying. T26 covers the recovery workflow.
 
 See the [T25 task and live acceptance steps](../T25-QUICK-DEPLOY.md).
 

@@ -420,23 +420,16 @@ function Show-QuickDeployAction {
         $choice = Read-Host 'Retry Docker operations with sudo? [y/N]'
         if ($choice -match '\A(?:y|yes)\z') { $true }
         elseif ($choice -match '\A(?:n|no)\z') { $false }
-    } -ReadBuildSettings {
-        param($image, [scriptblock]$readTerminalInputs)
-        Write-Host "The requested image '$image' is absent from the verified Docker daemon."
-        if (-not $readTerminalInputs) { Read-QuickDeployBuildSettings; return }
-        $inputs = & $readTerminalInputs
-        if ($inputs.Status -ceq 'OperatorCancelled') { return }
-        if ($inputs.Status -cne 'OK') { throw (Get-QuickDeployReason $inputs.Status) }
-        @{ BuildContext = $inputs.BuildContext; Dockerfile = $inputs.Dockerfile; BuildArgs = $inputs.BuildArgs }
     } -ConfirmDeployment {
         param($preview, [scriptblock]$readTerminalConfirmation)
-        $preview | Select-Object -Property * -ExcludeProperty Services | Format-List | Out-Host
+        $preview | Select-Object -Property * -ExcludeProperty Services, Storage | Format-List | Out-Host
         if ($preview.Services) { $preview.Services | Format-List | Out-Host }
+        if ($preview.Storage) { $preview.Storage | Format-List | Out-Host }
         if ($readTerminalConfirmation) { & $readTerminalConfirmation }
         else { Read-DeploymentChoice 'Approve the displayed Quick Deploy and its remote writes?' }
     }
-    $result | Select-Object -Property * -ExcludeProperty Preflight, Health, Version, Observation, Services | Format-List | Out-Host
-    foreach ($name in @('Health', 'Version', 'Observation','Services')) {
+    $result | Select-Object -Property * -ExcludeProperty Preflight, Health, Version, Observation, Services, Storage | Format-List | Out-Host
+    foreach ($name in @('Health', 'Version', 'Observation','Services','Storage')) {
         if ($result.$name) {
             Write-Host $name
             $result.$name | Format-List | Out-Host

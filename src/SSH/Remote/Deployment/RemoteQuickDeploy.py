@@ -14,10 +14,13 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 
 
 MAX_FILE = 65536
+MAX_BIND_BYTES = 128 * 1024 * 1024
+MAX_BIND_ENTRIES = 4096
 IMAGE_ID = r"sha256:[0-9a-f]{64}"
 IMAGE_REF = r"[A-Za-z0-9_./:\[\]-]{1,384}(?:@sha256:[0-9a-f]{64})?"
 SUDO_ERRORS = ('SudoFailed', 'SudoAuthenticationRequired', 'SudoCommandFailed', 'DaemonIdentityUnverified')
@@ -43,16 +46,172 @@ def serialized(value):
     return json.dumps(value, sort_keys=True).encode("ascii")
 
 
+def bind_path(source):
+    require(isinstance(source, str), 'UnsafeBindPath')
+    source = source.removeprefix('./')
+    parts = source.split('/')
+    require(len(source) <= 240 and all(
+        re.fullmatch(r'[A-Za-z0-9_.()+ -]+', part) and part == part.strip()
+        and not part.endswith('.') and not part.lower().startswith('.devops-')
+        for part in parts) and parts[0].lower() != 'compose.yaml', 'UnsafeBindPath')
+    return source
+
+
+def mountpoints():
+    # ismount() misses Linux bind mounts on the same filesystem.
+    return {Path(os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda match: bytes([int(match[1], 8)]), line.split()[4])))
+            for line in Path('/proc/self/mountinfo').read_bytes().splitlines()}
+
+
+def volume_definitions(volumes, project=None):
+    require(isinstance(volumes, dict), 'UnsupportedVolumeDefinition')
+    for key, opts in volumes.items():
+        opts = {} if opts is None else opts
+        valid_name = isinstance(key, str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,62}', key)
+        if not (valid_name and isinstance(opts, dict) and set(opts) <= ({'driver', 'name'} if project else {'driver'}) and
+                opts.get('driver', 'local') == 'local' and (not project or opts.get('name') == f'{project}_{key}')):
+            raise Rejected('UnsupportedVolumeDefinition', [key] if valid_name else None)
+    return {key: f'{project}_{key}' for key in sorted(volumes)} if project else {}
+
+
+def storage_model(model, project, local=False):
+    volumes = volume_definitions(model.get('volumes', {}), project)
+    used, sources, rows = set(), {}, {}
+    for service, settings in sorted(model['services'].items()):
+        mounts = []
+        for item in settings.get('volumes', []):
+            target, source = item.get('target', ''), item.get('source')
+            try:
+                require(isinstance(target, str) and target.startswith('/') and all(
+                    part and part not in ('.', '..') and part.isprintable() for part in target[1:].split('/')) and
+                    target not in {mount['Target'] for mount in mounts}, 'UnsupportedMount')
+                read_only = item.get('read_only', False)
+                require(isinstance(read_only, bool), 'UnsupportedMount')
+                fields = {'type', 'source', 'target', 'read_only'}
+                if item.get('type') == 'bind':
+                    options = item.get('bind', {})
+                    require(read_only and set(item) <= fields | {'bind'} and isinstance(options, dict) and
+                            set(options) <= {'create_host_path'} and (local or options.get('create_host_path', False) is False),
+                            'UnsupportedBindMount')
+                    source = bind_path(source)
+                    for key, existing in sources.items():
+                        folded = source.lower()
+                        require(existing == source or not (folded == key or folded.startswith(key + '/') or
+                                key.startswith(folded + '/')), 'ConflictingBindPaths')
+                    sources[source.lower()] = source
+                    if local:
+                        item.update(source='./' + source, bind={'create_host_path': False})
+                    mounts.append(dict(Type='bind', Source=source, Target=target, ReadOnly=True))
+                else:
+                    require(item.get('type') == 'volume' and set(item) <= fields | {'volume'} and
+                            not item.get('volume') and isinstance(source, str) and source in volumes, 'UnsupportedVolumeMount')
+                    used.add(source)
+                    mounts.append(dict(Type='volume', Source=volumes[source], Target=target, ReadOnly=read_only))
+            except Rejected as failure:
+                hint = target if isinstance(target, str) and target.isprintable() else '(invalid target)'
+                raise Rejected(str(failure), [service, hint]) from None
+        rows[service] = sorted(mounts, key=lambda mount: mount['Target'])
+    require(used == set(volumes), 'UnusedVolumeDefinition')
+    return volumes, rows
+
+
+def bind_tree(root, source, uid=None, emit=None, stamps=False):
+    """Fingerprint a portable tree, optionally copying exactly the inspected entries."""
+    checksum, identity = hashlib.sha256(), hashlib.sha256()
+    count = size = 0
+    mounted = mountpoints() if uid is not None else set()
+
+    def stamp(value):
+        return (value.st_dev, value.st_ino, value.st_mode, value.st_size, value.st_mtime_ns,
+                value.st_ctime_ns if os.name != 'nt' else None)
+
+    def metadata(path):
+        meta = path.lstat()
+        require(not getattr(meta, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT and
+                (stat.S_ISDIR(meta.st_mode) or stat.S_ISREG(meta.st_mode)) and
+                (uid is None or (meta.st_uid == uid and not meta.st_mode & 0o022 and path not in mounted)),
+                'UnsafeBindPath')
+        require(not stat.S_ISREG(meta.st_mode) or meta.st_nlink == 1, 'UnsafeBindPath')
+        return meta
+
+    def visit(path, name):
+        nonlocal count, size
+        bind_path(name)
+        meta = metadata(path)
+        count += 1
+        require(count <= MAX_BIND_ENTRIES, 'BindInputsTooLarge')
+        if stat.S_ISDIR(meta.st_mode):
+            kind = 'Directory'
+            checksum.update(serialized([name, kind]))
+            if emit:
+                emit(name, None, meta)
+            children = sorted(path.iterdir(), key=lambda child: child.name)
+            require(len({child.name.lower() for child in children}) == len(children), 'ConflictingBindPaths')
+            for child in children:
+                visit(child, name + '/' + child.name)
+        else:
+            kind = 'File'
+            size += meta.st_size
+            require(size <= MAX_BIND_BYTES, 'BindInputsTooLarge')
+            flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+            with os.fdopen(os.open(path, flags), 'rb') as stream:
+                require(stamp(os.fstat(stream.fileno())) == stamp(meta), 'BindStateChanged')
+                content = hashlib.sha256()
+                remaining = meta.st_size
+
+                class ReviewedReader:
+                    def read(self, length):
+                        nonlocal remaining
+                        chunk = stream.read(min(remaining, length))
+                        content.update(chunk)
+                        remaining -= len(chunk)
+                        return chunk
+
+                reader = ReviewedReader()
+                if emit:
+                    emit(name, reader, meta)
+                else:
+                    while reader.read(1024 * 1024):
+                        pass
+                require(not remaining and not stream.read(1), 'BindStateChanged')
+                checksum.update(serialized([name, kind, meta.st_size, content.hexdigest()]))
+                require(stamp(os.fstat(stream.fileno())) == stamp(meta), 'BindStateChanged')
+        current = metadata(path)
+        require(stamp(current) == stamp(meta), 'BindStateChanged')
+        identity.update(serialized([name, stamp(meta)]))
+        return kind
+
+    parts = bind_path(source).split('/')
+    for index in range(1, len(parts)):
+        require(stat.S_ISDIR(metadata(root.joinpath(*parts[:index])).st_mode), 'UnsafeBindPath')
+    kind = visit(root / source, source)
+    result = dict(Kind=kind, Hash=checksum.hexdigest(), Bytes=size, Entries=count)
+    if stamps:
+        result['Identity'] = identity.hexdigest()
+    return result
+
+
 def validate_source(data, project=False):
     require(0 < len(data) <= MAX_FILE, 'InvalidCompose')
     if data.startswith(b'{'):
         # Local Compose discovery freezes one self-contained service as JSON (valid YAML).
         parsed = json.loads(data)
-        require(set(parsed) == {'services'} and isinstance(parsed['services'], dict) and
+        require('services' in parsed and set(parsed) <= ({'services', 'volumes'} if project else {'services'}) and
+                isinstance(parsed['services'], dict) and
                 parsed['services'] and (project or len(parsed['services']) == 1), 'UnsupportedComposeSource')
+        volume_definitions(parsed.get('volumes', {}))
         for name, service in parsed['services'].items():
             require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}', name) and isinstance(service, dict)
-                    and set(service) <= RUNTIME_FIELDS | ({'depends_on'} if project else set()), 'UnsupportedComposeSource')
+                    and set(service) <= RUNTIME_FIELDS | ({'depends_on', 'volumes'} if project else set()), 'UnsupportedComposeSource')
+        if project:
+            for settings in parsed['services'].values():
+                for item in settings.get('volumes', []):
+                    require(isinstance(item, dict) and (item.get('type') != 'bind' or
+                            (str(item.get('source', '')).startswith('./') and isinstance(item.get('bind'), dict) and
+                             item['bind'].get('create_host_path') is False)), 'UnsupportedComposeSource')
+            parsed_volumes = {key: {'name': 'validation_' + key, **(opts or {})}
+                              for key, opts in parsed.get('volumes', {}).items()}
+            storage_model({**parsed, 'volumes': parsed_volumes}, 'validation')
         return
     # Restrict the YAML syntax before Compose can resolve includes, extends or external files.
     scalar = r'''(?:"[^"\\]*"|'[^']*'|[A-Za-z0-9_./:@$+{}?=, -]+)'''
@@ -82,11 +241,11 @@ def validate_model(model, project, service, image=None, probe_port=None, project
     networks = model.get('networks', {})
     network = networks.get('default', {})
     require(model.get('name') == project and (project_mode or set(services) == {service}) and
-            set(model) <= {'name', 'services', 'networks'} and
+            set(model) <= {'name', 'services', 'networks'} | ({'volumes'} if project_mode else set()) and
             set(networks) == {'default'} and network.get('name') == project + '_default' and
             set(network) <= {'name', 'ipam'} and not network.get('ipam'), 'UnsupportedComposeModel')
     settings = services[service]
-    require(set(settings) <= RUNTIME_FIELDS | {'networks'} | ({'depends_on'} if project_mode else set()) and
+    require(set(settings) <= RUNTIME_FIELDS | {'networks'} | ({'depends_on', 'volumes'} if project_mode else set()) and
             settings.get('networks') == {'default': None} and
             settings.get('pull_policy', 'never') == 'never', 'UnsupportedComposeModel')
     reference = settings.get('image', '')
@@ -155,6 +314,7 @@ class Deployment:
         self.active = self.directory / 'compose.yaml'
         self.stage = self.directory / ('.devops-quick-' + request['Token'])
         self.staged = self.stage / 'compose.yaml'
+        self.pending = self.directory / '.devops-quick-storage-pending'
         self.project = request['Project']
         self.service = request['Service']
         self.network = self.project + '_default'
@@ -390,23 +550,33 @@ class Deployment:
             allowed.add(expected)
             if binding['HostIP'] == '0.0.0.0':
                 allowed.add((key, '::', str(binding['Port'])))
-        require(observed <= allowed and
-                set(net['Networks']) == {self.network} and not container['Mounts'], 'RunningConfigurationMismatch')
+        expected_mounts = {(mount['Type'], str(self.directory / mount['Source']) if mount['Type'] == 'bind' else mount['Source'],
+                            mount['Target'], not mount['ReadOnly']) for mount in model.get('Mounts', [])}
+        actual_mounts = {(mount['Type'], mount.get('Name') if mount['Type'] == 'volume' else mount.get('Source'),
+                          mount['Destination'], mount['RW']) for mount in container['Mounts']}
+        require(observed <= allowed and set(net['Networks']) == {self.network} and
+                actual_mounts == expected_mounts and len(container['Mounts']) == len(expected_mounts),
+                'RunningConfigurationMismatch')
         return dict(Container=container['Id'], StartedAt=container['State']['StartedAt'], ImageId=actual)
 
     def snapshot(self, ignore_stage=False):
         self.directory_checks()
+        require(not os.path.lexists(self.pending), 'StorageRecoveryRequired')
         entries = set(self.directory.iterdir()) if self.directory.exists() else set()
         if ignore_stage:
             entries.discard(self.stage)
         container = self.container()
         volumes = self.docker('volume', 'ls', '-q', '--filter', 'label=com.docker.compose.project=' + self.project)
-        require(not volumes.strip(), 'ProjectConflict')
+        labelled = volumes.decode('utf-8').splitlines()
+        project_mode = bool(self.request.get('ProjectServices'))
+        if not project_mode:
+            require(not labelled, 'VolumeTopologyChanged')
         networks = self.docker('network', 'ls', '--format', '{{.Name}}').decode().splitlines()
         project_networks = self.docker('network', 'ls', '--filter', 'label=com.docker.compose.project=' + self.project,
                                        '--format', '{{.Name}}').decode().splitlines()
         if not entries and container is None:
             require(self.network not in networks and not project_networks, 'ProjectConflict')
+            require(not labelled, 'UnexpectedVolume')
             return dict(Type='First')
         require(self.active in entries, 'ProjectConflict')
         require(container is not None, 'ServiceNotRunning')
@@ -423,8 +593,11 @@ class Deployment:
             raise Rejected('PreviousComposeUnverified')
         except OSError:
             raise Rejected('PreviousComposeUnverified')
-        runtime = self.running(container, model)
-        return dict(Type='Update', Model=model, Runtime=runtime)
+        state = dict(Type='Update', Model=model)
+        if project_mode:
+            state.update(self.storage_snapshot(model, container, labelled))
+        state['Runtime'] = self.running(container, model)
+        return state
 
     def inspect(self, data):
         self.directory_checks()
@@ -444,6 +617,7 @@ class Deployment:
         previous = self.snapshot()
         if self.request.get('ProjectServices'):
             self.check_topology(previous, model)
+            self.plan_storage(previous, model)
             self.resolve_images(model, allow_missing=True)
             require(self.identity() == identity, 'TargetIdentityChanged')
             primary = next(row for row in model['Services'] if row['Service'] == self.service)
@@ -554,6 +728,34 @@ class Deployment:
         require(self.identity() == identity, 'TargetIdentityChanged')
         return dict(ImageId=image_id)
 
+    def pull_image(self):
+        approved = self.request['Approved']
+        image = self.request['PullImage']
+        rows = approved['Model'].get('Services', [approved['Model']])
+        require(re.fullmatch(IMAGE_REF, image) and not image.startswith('-') and
+                any(row['Image'] == image and not row.get('ImageId') for row in rows), 'ImageReferenceMismatch')
+        self.check_previous()
+        try:
+            self.local_image(image)
+        except Rejected as failure:
+            if str(failure) != 'ImageUnavailable':
+                raise
+        else:
+            raise Rejected('ImageStateChanged')
+        output = self.docker('pull', '--', image, seconds=300, code='ImagePullFailed')
+        digests = re.findall(rb'(?m)^Digest: (sha256:[a-f0-9]{64})\r?$', output)
+        require(len(digests) == 1, 'PulledImageMismatch')
+        pulled = digests[0].decode('ascii')
+        if '@' in image:
+            require(image.rsplit('@', 1)[1] == pulled, 'PulledImageMismatch')
+            immutable = image
+        else:
+            immutable = image.rsplit(':', 1)[0] + '@' + pulled
+        image_id = self.local_image(immutable)
+        require(self.local_image(image) == image_id, 'PulledImageMismatch')
+        require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
+        return dict(ImageId=image_id)
+
     def cleanup_build(self):
         require(self.uid == self.request['Approved']['Identity']['Uid'], 'BuildCleanupUnverified')
         try:
@@ -582,6 +784,9 @@ class Deployment:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self.lock():
             self.check_previous()
+            if self.request.get('ProjectServices'):
+                approved = self.request['Approved']
+                self.verify_bind_backup(approved['Model'], approved['Previous'])
             self.stage.mkdir(mode=0o700)
         return {}
 
@@ -589,6 +794,10 @@ class Deployment:
         approved = self.request['Approved']
         with self.lock():
             self.check_previous(ignore_stage=True)
+            if self.request.get('BindInputs'):
+                stage = self.stage.lstat()
+                require(stat.S_ISDIR(stage.st_mode) and stage.st_uid == self.uid and
+                        stat.S_IMODE(stage.st_mode) == 0o700, 'StagedBindMismatch')
             previous = approved['Previous']
             if previous['Type'] == 'Update':
                 archive = Path(self.env['HOME']) / '.devops-cli-backups' / self.request['BackupId'] / 'archive' / 'files'
@@ -611,6 +820,7 @@ class Deployment:
                     self.check_free_port(binding['Port'])
             require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
             if self.request.get('ProjectServices'):
+                self.plan_storage(previous, model)
                 self.resolve_images(model, allow_missing=False)
             else:
                 model['ImageId'] = self.local_image(model['Image'])
@@ -618,6 +828,15 @@ class Deployment:
             if changed:
                 code = 'StagedImageChanged' if changed == ['ImageId'] else 'EffectivePlanChanged'
                 raise Rejected(code, changed)
+            if model.get('BindPlan') or model.get('Volumes'):
+                replacements = self.prepare_storage(model, previous)
+                self.check_previous(ignore_stage=True)
+                self.plan_storage(previous, model)
+                require(model.get('BindPlan') == approved['Model'].get('BindPlan'), 'BindStateChanged')
+                with self.pending.open('x', encoding='ascii') as marker:
+                    marker.write(self.request['Token'])
+                self.published = True
+                self.promote_binds(replacements)
             if previous['Type'] == 'First':
                 os.link(self.staged, self.active, follow_symlinks=False)
             else:
@@ -627,6 +846,11 @@ class Deployment:
             source, options = ('-', {'data': data}) if self.sudo_socket else (self.active, {})
             args = ('--no-build', '--pull', 'never') if self.request.get('ProjectServices') else (
                 '--no-deps', '--no-build', '--pull', 'never', self.service)
+            if model.get('BindPlan'):
+                force = self.recreate_for_binds(previous, model)
+                if force:
+                    self.compose(source, 'up', '--detach', '--no-deps', '--force-recreate', *args, *force,
+                                 seconds=90, code='ComposeUpFailed', **options)
             self.compose(source, 'up', '--detach', *args, seconds=90, code='ComposeUpFailed', **options)
         return {}
 
@@ -711,7 +935,23 @@ class Deployment:
                     except Rejected as failure:
                         result['State'] = str(failure)
                     results.append(result)
-                return dict(ActiveFile=active, Services=results)
+                result = dict(ActiveFile=active, Services=results)
+                if approved['Model'].get('BindPlan') or approved['Model'].get('Volumes'):
+                    result['StoragePending'] = os.path.lexists(self.pending)
+                    result['Binds'] = {}
+                    for source, entry in approved['Model'].get('BindPlan', {}).items():
+                        try:
+                            actual = bind_tree(self.directory, source, self.uid)
+                            old = approved['Previous'].get('BindState', {}).get(source, {})
+                            state = ('Approved bytes' if actual['Hash'] == entry['Hash'] else
+                                     'Previous bytes' if actual['Hash'] == old.get('Hash') else 'Other bytes')
+                        except FileNotFoundError:
+                            state = 'Absent'
+                        except (OSError, Rejected):
+                            state = 'Unverified'
+                        result['Binds'][source] = state
+                    result['Volumes'] = 'Unconfirmed; inspect volume identity and service attachments'
+                return result
             state, actual = ('Absent', None) if container is None else ('Unverified', None)
             if container is not None:
                 for candidate in (approved['Model'], approved['Previous'].get('Model')):
@@ -732,16 +972,25 @@ class Deployment:
                 meta = self.stage.lstat()
                 require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and
                         stat.S_IMODE(meta.st_mode) == 0o700, 'StageCleanupUnverified')
-                if os.path.lexists(self.staged):
-                    self.staged.unlink()
-                self.stage.rmdir()
+                if self.request.get('BindInputs'):
+                    allowed = re.compile(r'compose\.yaml|binds\.tar|binds|displaced-[0-9]+')
+                    require(all(allowed.fullmatch(p.name) for p in self.stage.iterdir()) and
+                            not any(path == self.stage or self.stage in path.parents for path in mountpoints()),
+                            'StageCleanupUnverified')
+                    shutil.rmtree(self.stage)
+                else:
+                    if os.path.lexists(self.staged):
+                        self.staged.unlink()
+                    self.stage.rmdir()
         return {}
 
 
 class ProjectDeployment(Deployment):
     def config(self, data, image=None):
         validate_source(data, project=True)
-        effective = json.loads(self.compose('-', 'config', '--format', 'json', data=data, code='InvalidCompose'))
+        effective = json.loads(self.compose('-', 'config', '--no-path-resolution', '--format', 'json',
+                                            data=data, code='InvalidCompose'))
+        volumes, mounts = storage_model(effective, self.project)
         requested = {row['Service']: row for row in self.request['ProjectServices']}
         services = effective['services']
         if image:
@@ -763,12 +1012,231 @@ class ProjectDeployment(Deployment):
                         options.get('required') is True and not options.get('restart'), 'UnsupportedComposeModel')
             row.update(Service=name, ServiceHash=hashes[name],
                        Dependencies=settings.get('depends_on', {}), ConfigDigest=digest(serialized(settings)))
+            if mounts[name]:
+                row['Mounts'] = mounts[name]
             rows.append(row)
             bindings.extend(row['Bindings'])
         require(len({b['Port'] for b in bindings}) == len(bindings), 'PortConflict')
         primary = next((r for r in rows if r['Service'] == self.service), rows[0])
-        return dict(Services=rows, Bindings=bindings, Image=primary['Image'], FileHash=digest(data),
-                    ModelHash=digest(serialized(effective)))
+        model = dict(Services=rows, Bindings=bindings, Image=primary['Image'], FileHash=digest(data),
+                     ModelHash=digest(serialized(effective)))
+        if volumes:
+            model['Volumes'] = volumes
+        return model
+
+    def volume_state(self, model, containers, labelled=None):
+        volumes = model.get('Volumes', {})
+        if labelled is None:
+            labelled = self.docker('volume', 'ls', '-q', '--filter',
+                                   'label=com.docker.compose.project=' + self.project).decode().splitlines()
+        require(not set(labelled) - set(volumes.values()), 'UnexpectedVolume')
+        state = {}
+        for key, name in volumes.items():
+            try:
+                require(name in labelled, 'VolumeIdentityUnverified')
+                records = json.loads(self.docker('volume', 'inspect', '--', name, code='VolumeIdentityUnverified'))
+                require(len(records) == 1, 'VolumeIdentityUnverified')
+                item = records[0]
+                labels = item.get('Labels') or {}
+                require(item.get('Name') == name and item.get('Driver') == 'local' and item.get('Scope') == 'local' and
+                        not item.get('Options') and labels.get('com.docker.compose.project') == self.project and
+                        labels.get('com.docker.compose.volume') == key and item.get('CreatedAt') and
+                        item.get('Mountpoint', '').startswith('/'), 'VolumeIdentityUnverified')
+                expected = {containers[row['Service']]['Id'] for row in model['Services'] if row['Service'] in containers
+                            and any(mount['Type'] == 'volume' and mount['Source'] == name for mount in row.get('Mounts', []))}
+                consumers = self.docker('container', 'ls', '-aq', '--no-trunc', '--filter', 'volume=' + name)
+                require(expected and set(consumers.decode().splitlines()) == expected, 'VolumeAttachmentUnverified')
+                state[name] = {field: item[field] for field in ('Name', 'Driver', 'Scope', 'CreatedAt', 'Mountpoint')}
+            except Rejected as failure:
+                raise Rejected(str(failure), [name]) from None
+        return state
+
+    def storage_snapshot(self, model, containers, labelled):
+        volumes = self.volume_state(model, containers, labelled)
+        binds = {}
+        for row in model['Services']:
+            for mount in row.get('Mounts', []):
+                source = mount['Source']
+                if mount['Type'] == 'bind' and source not in binds:
+                    try:
+                        binds[source] = bind_tree(self.directory, source, self.uid, stamps=True)
+                    except (Rejected, OSError) as failure:
+                        code = str(failure) if isinstance(failure, Rejected) else 'BindSourceUnavailable'
+                        raise Rejected(code, [row['Service'], source, mount['Target']]) from None
+        return dict(BindState=binds, VolumeState=volumes)
+
+    def bind_destination(self, source):
+        path = self.directory / bind_path(source)
+        parents = []
+        mounted = mountpoints()
+        for part in reversed(path.parents):
+            if self.directory not in part.parents:
+                continue
+            if os.path.lexists(part):
+                meta = part.lstat()
+                require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and not meta.st_mode & 0o022 and
+                        part not in mounted, 'UnsafeBindPath')
+                parents.append([meta.st_dev, meta.st_ino, meta.st_mode])
+            else:
+                parents.append(None)
+        return path, digest(serialized(parents))
+
+    def plan_storage(self, previous, model):
+        volumes = model.get('Volumes', {})
+        old = previous.get('Model', {})
+        def attachments(candidate):
+            return {row['Service']: [mount for mount in row.get('Mounts', []) if mount['Type'] == 'volume']
+                    for row in candidate.get('Services', []) if any(m['Type'] == 'volume' for m in row.get('Mounts', []))}
+
+        if previous['Type'] == 'Update':
+            require(volumes == old.get('Volumes', {}) and attachments(model) == attachments(old), 'VolumeTopologyChanged')
+        elif volumes:
+            existing = set(self.docker('volume', 'ls', '-q').decode().splitlines()) & set(volumes.values())
+            if existing:
+                raise Rejected('UnexpectedVolume', sorted(existing))
+
+        sources = {mount['Source'] for row in model['Services'] for mount in row.get('Mounts', []) if mount['Type'] == 'bind'}
+        inputs = self.request.get('BindInputs', {})
+        require(sources == set(inputs), 'EffectivePlanChanged')
+        if not inputs:
+            return
+        require(not any(part.lower().startswith('.devops-') for part in self.directory.parts), 'UnsafeBindPath')
+        require(sum(item['Bytes'] for item in inputs.values()) <= MAX_BIND_BYTES and
+                sum(item['Entries'] for item in inputs.values()) <= MAX_BIND_ENTRIES, 'BindInputsTooLarge')
+        plan = {}
+        old_binds = previous.get('BindState', {})
+        for source in sorted(sources):
+            entry = inputs[source]
+            require(set(entry) == {'Kind', 'Hash', 'Bytes', 'Entries'} and entry['Kind'] in ('File', 'Directory') and
+                    re.fullmatch(r'[0-9a-f]{64}', entry['Hash']) and 0 <= entry['Bytes'] <= MAX_BIND_BYTES and
+                    1 <= entry['Entries'] <= MAX_BIND_ENTRIES, 'EffectivePlanChanged')
+            try:
+                path, parents = self.bind_destination(source)
+                for prior_source in old_binds:
+                    prior, new = prior_source.lower(), source.lower()
+                    require(prior_source == source or (prior != new and not prior.startswith(new + '/') and
+                            not new.startswith(prior + '/')), 'ConflictingBindPaths')
+                prior = old_binds.get(source)
+                require(os.path.lexists(path) == bool(prior), 'BindDestinationConflict')
+                require(not prior or prior['Kind'] == entry['Kind'], 'BindSourceTypeChanged')
+                action = 'Create' if not prior else 'Reuse' if prior['Hash'] == entry['Hash'] else 'Replace'
+                plan[source] = dict(**entry, Action=action, Parents=parents)
+            except Rejected as failure:
+                raise Rejected(str(failure), [source]) from None
+        model['BindPlan'] = plan
+
+    def bind_backup_path(self):
+        backup_id = self.request['BackupId']
+        require(re.fullmatch('[a-f0-9]{32}', backup_id), 'BackupContentMismatch')
+        home = Path(self.env['HOME'])
+        backup = home / '.devops-cli-backups' / backup_id
+        for path in (home, backup.parent, backup):
+            meta = path.lstat()
+            require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and
+                    not meta.st_mode & (0o022 if path == home else 0o077), 'BackupContentMismatch')
+        return backup / 'binds'
+
+    def backup_binds(self):
+        approved = self.request['Approved']
+        replacements = [path for path, entry in approved['Model']['BindPlan'].items() if entry['Action'] == 'Replace']
+        require(replacements, 'BackupContentMismatch')
+        with self.lock():
+            self.check_previous()
+            root = self.bind_backup_path()
+            root.mkdir(mode=0o700)
+
+            def capture(name, stream, _meta):
+                path = root / name
+                if stream is None:
+                    path.mkdir(parents=True, exist_ok=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open('xb') as destination:
+                        shutil.copyfileobj(stream, destination)
+
+            for source in replacements:
+                scan = bind_tree(self.directory, source, self.uid, emit=capture, stamps=True)
+                require(scan == approved['Previous']['BindState'][source], 'BindStateChanged')
+        return {}
+
+    def verify_bind_backup(self, model, previous):
+        for source, entry in model.get('BindPlan', {}).items():
+            if entry['Action'] == 'Replace':
+                try:
+                    root = self.bind_backup_path()
+                    meta = root.lstat()
+                    require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and not meta.st_mode & 0o077,
+                            'BackupContentMismatch')
+                    archived = bind_tree(root, source, self.uid)
+                    expected = previous['BindState'][source]
+                    require(all(expected[key] == value for key, value in archived.items()), 'BackupContentMismatch')
+                except (OSError, Rejected):
+                    raise Rejected('BackupContentMismatch', [source]) from None
+
+    def prepare_storage(self, model, previous):
+        plan = model.get('BindPlan', {})
+        if not plan:
+            return []
+        self.verify_bind_backup(model, previous)
+        unpacked = self.stage / 'binds'
+        unpacked.mkdir(mode=0o700)
+        total = count = 0
+        try:
+            fd = os.open(self.stage / 'binds.tar', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                meta = os.fstat(stream.fileno())
+                require(stat.S_ISREG(meta.st_mode) and meta.st_uid == self.uid and not meta.st_mode & 0o022 and
+                        meta.st_size <= MAX_BIND_BYTES + MAX_BIND_ENTRIES * 4096, 'StagedBindMismatch')
+                with tarfile.open(fileobj=stream, mode='r:') as archive:
+                    seen = set()
+                    for member in archive:
+                        name = bind_path(member.name)
+                        count += 1
+                        total += member.size
+                        require(member.name == name and name not in seen and count <= MAX_BIND_ENTRIES and
+                                0 <= member.size and total <= MAX_BIND_BYTES and
+                                any(name == source or name.startswith(source + '/') for source in plan), 'StagedBindMismatch')
+                        seen.add(name)
+                        path = unpacked / name
+                        if member.type == tarfile.DIRTYPE:
+                            require(member.size == 0, 'StagedBindMismatch')
+                            path.mkdir(parents=True, exist_ok=True)
+                            path.chmod(0o755)
+                        else:
+                            require(member.type == tarfile.REGTYPE and not member.sparse, 'StagedBindMismatch')
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            with archive.extractfile(member) as data, path.open('xb') as target:
+                                shutil.copyfileobj(data, target)
+                            path.chmod(0o644)
+            for source, entry in plan.items():
+                require(all(entry[key] == value for key, value in bind_tree(unpacked, source, self.uid).items()),
+                        'StagedBindMismatch')
+            require(count == sum(entry['Entries'] for entry in plan.values()), 'StagedBindMismatch')
+        except (OSError, tarfile.TarError, Rejected):
+            raise Rejected('StagedBindMismatch') from None
+        return [(unpacked / source, self.directory / source, entry['Action'])
+                for source, entry in plan.items() if entry['Action'] != 'Reuse']
+
+    def promote_binds(self, replacements):
+        for index, (staged, active, action) in enumerate(replacements):
+            active.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if action == 'Replace' and staged.is_dir():
+                active.rename(self.stage / ('displaced-' + str(index)))
+            elif action == 'Create':
+                require(not os.path.lexists(active), 'BindDestinationConflict')
+            os.replace(staged, active)
+
+    def recreate_for_binds(self, previous, model):
+        prior = {row['Service']: row for row in previous.get('Model', {}).get('Services', [])}
+        return [row['Service'] for row in model['Services'] if row['Service'] in prior and
+                row['ServiceHash'] == prior[row['Service']]['ServiceHash'] and
+                row['ImageId'] == previous['Runtime'][row['Service']]['ImageId'] and
+                self.bind_content_changed(row, model)]
+
+    @staticmethod
+    def bind_content_changed(row, model):
+        return any(mount['Type'] == 'bind' and model.get('BindPlan', {}).get(mount['Source'], {}).get('Action') == 'Replace'
+                   for mount in row.get('Mounts', []))
 
     def container(self):
         ids = self.docker('container', 'ls', '-aq', '--no-trunc', '--filter',
@@ -845,6 +1313,10 @@ class ProjectDeployment(Deployment):
             require(digest(self.file_bytes(self.active)) == model['FileHash'], 'ActiveContentChanged')
             containers = self.container() or {}
             require(set(containers) <= set(checks), 'ProjectConflict')
+            storage = bool(model.get('BindPlan') or model.get('Volumes'))
+            if storage:
+                require(self.file_bytes(self.pending) == self.request['Token'].encode('ascii'), 'StorageRecoveryRequired')
+                before = self.verify_storage(model, approved['Previous'], containers)
             for row in model['Services']:
                 name = row['Service']
                 spec = checks[name]
@@ -856,7 +1328,9 @@ class ProjectDeployment(Deployment):
                     runtime = super().running(container, row, row['ImageId'])
                     result.update(**runtime, LastVerified='Running with intended image')
                     prior = approved['Previous'].get('Runtime', {}).get(name, {})
-                    if old.get(name, {}).get('ConfigDigest') == row['ConfigDigest'] and prior.get('ImageId') == row['ImageId']:
+                    if self.bind_content_changed(row, model) and prior:
+                        require(prior['Container'] != runtime['Container'], 'BindConsumerNotRecreated')
+                    elif old.get(name, {}).get('ConfigDigest') == row['ConfigDigest'] and prior.get('ImageId') == row['ImageId']:
                         require(prior == runtime, 'UnchangedContainerReplaced')
                     result['DockerHealth'] = self.docker_health(container, lambda: (self.container() or {}).get(name))
                     if row['Bindings']:
@@ -879,7 +1353,24 @@ class ProjectDeployment(Deployment):
                         require(item['State'].get('Health', {}).get('Status', 'healthy') == 'healthy', 'DockerHealthFailed')
                     except Rejected as failure:
                         result.update(Status='FAIL', Reason=str(failure))
+            if storage:
+                require(before == self.verify_storage(model, approved['Previous'], final), 'StorageStateChanged')
+                if all(result['Status'] == 'PASS' for result in results):
+                    self.pending.unlink()
+                    return dict(Services=results, Storage=[dict(Service=row['Service'], **mount,
+                                Action=('Reused and verified' if mount['Source'] in before['VolumeState'] and
+                                        approved['Previous']['Type'] == 'Update' else 'Verified'))
+                                for row in model['Services'] for mount in row.get('Mounts', [])])
         return dict(Services=results)
+
+    def verify_storage(self, model, previous, containers):
+        state = self.storage_snapshot(model, containers, None)
+        for source, entry in model.get('BindPlan', {}).items():
+            require(all(state['BindState'][source][field] == entry[field] for field in ('Hash', 'Kind', 'Bytes', 'Entries')),
+                    'BindStateChanged')
+        if previous['Type'] == 'Update':
+            require(state['VolumeState'] == previous.get('VolumeState', {}), 'VolumeIdentityUnverified')
+        return state
 
 
 def session_address(token):
@@ -979,8 +1470,8 @@ def build_inputs_on_terminal():
 def serve_session(baseline):
     address = session_address(baseline['Session'])
     fixed = ('Session', 'Token', 'Directory', 'Project', 'Service', 'Image', 'ExpectedUid', 'SudoSocket')
-    actions = ('inspect', 'preflight', 'confirm', 'build_inputs', 'prepare_build', 'build_image', 'verify_image',
-               'prepare', 'apply', 'verify', 'observe', 'close')
+    actions = ('inspect', 'preflight', 'confirm', 'build_inputs', 'prepare_build', 'build_image', 'verify_image', 'pull_image',
+               'backup_binds', 'prepare', 'apply', 'verify', 'observe', 'close')
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(address)
         listener.listen(1)
@@ -1035,8 +1526,8 @@ def main(request):
     if request.get('Session'):
         return session_client(request)
     require(not request.get('SudoSocket'), 'SudoSessionLost')
-    require(request['Action'] in ('inspect', 'prepare_build', 'build_image', 'verify_image', 'cleanup_build',
-                                 'prepare', 'apply', 'verify', 'observe', 'cleanup'), 'InvalidRequest')
+    require(request['Action'] in ('inspect', 'prepare_build', 'build_image', 'verify_image', 'pull_image', 'cleanup_build',
+                                 'backup_binds', 'prepare', 'apply', 'verify', 'observe', 'cleanup'), 'InvalidRequest')
     return execute(request, sys.stdin.buffer)
 
 

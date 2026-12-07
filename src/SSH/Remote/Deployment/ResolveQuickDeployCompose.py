@@ -6,12 +6,17 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
+
+storage = runpy.run_path(str(Path(__file__).with_name('RemoteQuickDeploy.py')))
+Rejected = storage['Rejected']
 
 
 def checked_path(path, directory=False):
@@ -57,13 +62,46 @@ def read_source(data):
         raise ValueError('Expected a Compose project with a services mapping.')
     if 'include' in source:
         reject_file_reference('project.include', source['include'])
-    keys(source, {'services', 'version', 'name'}, 'project')
+    keys(source, {'services', 'version', 'name', 'volumes'}, 'project')
+    storage['volume_definitions'](source.get('volumes', {}))
     services = source['services']
     for name, settings in services.items():
         validate_service_source(name, settings)
     if len({name.lower() for name in services}) != len(services):
         raise ValueError('Compose service names must be distinct regardless of case.')
     return list(services)
+
+
+def bind_inputs(compose, sources, output=None):
+    checked_path(compose)
+
+    def collect(archive=None):
+        def emit(name, stream, meta):
+            item = tarfile.TarInfo(name)
+            item.type = tarfile.REGTYPE if stream else tarfile.DIRTYPE
+            item.size = meta.st_size if stream else 0
+            archive.addfile(item, stream)
+
+        result = {}
+        for source in sources:
+            source = storage['bind_path'](source)
+            if source.split('/')[0].lower() == compose.name.lower():
+                raise Rejected('UnsafeBindPath', [source])
+            try:
+                result[source] = storage['bind_tree'](compose.parent, source, emit=emit if archive else None)
+            except OSError:
+                raise Rejected('BindSourceUnavailable', [source]) from None
+            except Rejected as failure:
+                raise Rejected(str(failure), [source]) from None
+        if (sum(item['Bytes'] for item in result.values()) > storage['MAX_BIND_BYTES'] or
+                sum(item['Entries'] for item in result.values()) > storage['MAX_BIND_ENTRIES']):
+            raise Rejected('BindInputsTooLarge')
+        return result
+
+    if not output:
+        return collect()
+    with tarfile.open(output, 'w') as archive:
+        return collect(archive)
 
 
 def validate_service_source(name, settings):
@@ -147,6 +185,14 @@ def resolve(path, project, tag=None):
     if set(model['services']) != set(names):
         raise ValueError('The effective Compose service selection differs from the input project.')
     blockers, entries, published = [], [], {}
+    volumes, mounts = storage['storage_model'](model, project, local=True)
+    bind_sources = sorted({mount['Source'] for refs in mounts.values() for mount in refs if mount['Type'] == 'bind'})
+    try:
+        binds = bind_inputs(path, bind_sources) if bind_sources else {}
+    except Rejected as failure:
+        affected = [f"{service} {mount['Source']} -> {mount['Target']}" for service, refs in mounts.items()
+                    for mount in refs if mount['Source'] in (failure.changed or [])]
+        raise Rejected(str(failure), affected) from None
     for name in names:
         service = model['services'][name]
         entry = resolve_service(path, name, service, tag if len(names) == 1 else None, blockers)
@@ -163,11 +209,15 @@ def resolve(path, project, tag=None):
     if len(entries) == 1 and not entries[0]['Ports']:
         blockers.append(f"{names[0]}.ports needs a fixed published port for HTTP verification.")
     # Compose config escapes literal dollars for re-reading.
-    runtime = json.dumps({'services': model['services']}, ensure_ascii=True, separators=(',', ':')).encode()
+    runtime_model = {'services': model['services']}
+    if volumes:
+        runtime_model['volumes'] = {key: {k: v for k, v in model['volumes'][key].items() if k == 'driver'} for key in volumes}
+    runtime = json.dumps(runtime_model, ensure_ascii=True, separators=(',', ':')).encode()
     if len(runtime) > 65536:
         raise ValueError('The resolved deployment exceeds the 64 KiB Compose limit.')
     return dict(**(entries[0] if len(entries) == 1 else {}), Services=entries, Blockers=blockers,
-                SourceHash=hashlib.sha256(data).hexdigest(), Runtime=None if blockers else base64.b64encode(runtime).decode())
+                BindInputs=binds, Storage=bool(binds or volumes), SourceHash=hashlib.sha256(data).hexdigest(),
+                Runtime=None if blockers else base64.b64encode(runtime).decode())
 
 
 def resolve_service(path, name, service, tag, blockers):
@@ -206,9 +256,6 @@ def resolve_service(path, name, service, tag, blockers):
                 dependency.get('condition') not in ('service_started', 'service_healthy') or
                 dependency.get('required') is not True or dependency.get('restart', False)):
             blockers.append(f'{name}.depends_on.{peer} requires a long-running, required dependency without restart propagation.')
-    for ref in service.get('volumes', []):
-        blockers.append(f"{name}.volumes requires {ref.get('source', '(anonymous volume)')} at {ref['target']}. "
-                        "Quick Deploy cannot stage runtime mounts. Package the required files in the image.")
     summary = {key: value for key, value in service.items() if value is not None}
     for key in ('environment', 'command', 'entrypoint', 'healthcheck'):
         if key in summary:
@@ -242,9 +289,26 @@ def candidates(folder):
 if __name__ == '__main__':
     try:
         import yaml
-        result = candidates(Path(sys.argv[2])) if sys.argv[1] == '--candidates' else resolve(Path(sys.argv[1]), sys.argv[2], *sys.argv[3:])
+        if sys.argv[1] == '--binds':
+            result = dict(BindInputs=bind_inputs(Path(sys.argv[2]), json.loads(base64.b64decode(sys.argv[3])), *sys.argv[4:]))
+        else:
+            result = candidates(Path(sys.argv[2])) if sys.argv[1] == '--candidates' else resolve(Path(sys.argv[1]), sys.argv[2], *sys.argv[3:])
         print(json.dumps(result))
     except ImportError:
         print(json.dumps({'Error': 'Install the Windows Compose reader with python -m pip install PyYAML.'}))
     except (ValueError, OSError, RecursionError, subprocess.TimeoutExpired) as error:
         print(json.dumps({'Error': str(error)}))
+    except Rejected as error:
+        reason = {
+            'UnsupportedVolumeDefinition': 'Use project-scoped named volumes with the default local driver and no custom options or name.',
+            'UnusedVolumeDefinition': 'Every named volume must have a service attachment.',
+            'UnsupportedVolumeMount': 'Use a declared named volume without custom mount options.',
+            'UnsupportedBindMount': 'Use a relative, read-only bind without custom bind options.',
+            'UnsupportedMount': 'Use distinct absolute container mount targets.',
+            'ConflictingBindPaths': 'Bind sources must be disjoint or reference the same path exactly.',
+            'UnsafeBindPath': 'Use a project-relative path with regular files and directories, without links or reserved paths.',
+            'BindSourceUnavailable': 'A bind source is missing or unreadable.',
+            'BindStateChanged': 'Bind contents changed while being read. Review a fresh plan.',
+            'BindInputsTooLarge': 'Bind inputs exceed 128 MiB or 4096 entries.',
+        }[str(error)]
+        print(json.dumps({'Error': reason + (' ' + ', '.join(error.changed) if error.changed else '')}))

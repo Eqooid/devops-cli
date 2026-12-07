@@ -1,5 +1,29 @@
 # Testing
 
+## T25d Compose storage
+
+Run the Windows orchestration and Compose discovery tests in a fresh PowerShell
+process with Python, PyYAML and Docker Compose v2 available.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command 'Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Remote/QuickDeploy.Tests.ps1 -EnableExit'
+$env:DEVOPS_T25_COMPOSE = '1'
+python -B tests/SSH/Remote/QuickDeployWorker.Tests.py src/SSH/Remote/Deployment/RemoteQuickDeploy.py QuickDeployTests.test_project_release_hashes_and_storage_discovery
+Remove-Item Env:DEVOPS_T25_COMPOSE
+```
+
+Run the worker tests on Ubuntu. To include the live fixture, use an isolated
+local Docker daemon, Docker Compose v2 and Python with PyYAML. The fixture
+creates unique temporary projects. It removes its test containers and networks
+and leaves its named volume on the disposable daemon.
+
+```bash
+docker pull node:24-bookworm-slim
+printf 'FROM node:24-bookworm-slim\nLABEL t25d.release=second\n' | docker build -t devops-t25d-node:v2 -
+DEVOPS_T25D_LIVE=1 DEVOPS_T25D_IMAGE=node:24-bookworm-slim DEVOPS_T25D_IMAGE_V2=devops-t25d-node:v2 \
+  python3 -B tests/SSH/Remote/QuickDeployWorker.Tests.py src/SSH/Remote/Deployment/RemoteQuickDeploy.py
+```
+
 ## T25a Deployment Profiles
 
 Run these suites from the repository root in separate Windows PowerShell 5.1

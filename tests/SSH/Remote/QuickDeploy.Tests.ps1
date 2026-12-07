@@ -29,6 +29,7 @@ Describe 'Quick Deploy orchestration' {
         $script:cachedId = 'sha256:' + ('a' * 64)
         $script:builtId = 'sha256:' + ('b' * 64)
         $script:buildStatus = 'OK'
+        $script:pullStatus = 'OK'
         $script:imageVerificationStatus = 'OK'
         $script:buildCleanupStatus = 'OK'
         $script:context = Join-Path $TestDrive 'context'
@@ -38,6 +39,8 @@ Describe 'Quick Deploy orchestration' {
         $script:buildSettings = @{ BuildContext = $script:context; Dockerfile = 'Dockerfile'; BuildArgs = 'APP_VERSION=v2' }
         $script:ready = 'READY WITH WARNINGS'
         $script:backupFailure = ''
+        $script:bindBackupFailure = $false
+        $script:bindPlan = $null
         $script:transferSuccess = $true
         $script:applyStatus = 'OK'
         $script:verifyStatus = 'OK'
@@ -82,7 +85,8 @@ Describe 'Quick Deploy orchestration' {
                         $rows = @(foreach ($s in $Request.ProjectServices) {
                             [pscustomobject]@{ Service = $s.Service; Image = $s.Image; ImageStatus = $script:imageStatus
                                 ImageId = $(if ($script:imageStatus -ceq 'OK') { $script:cachedId })
-                                Bindings = @(); ServiceHash = $s.Service; ConfigDigest = $s.Image }
+                                Bindings = @(); ServiceHash = $s.Service; ConfigDigest = $s.Image
+                                Mounts = $(if ($script:bindPlan) { @([pscustomobject]@{Type='bind'; Source='server.js'; Target='/app/server.js'; ReadOnly=$true}) }) }
                         })
                         $previous = @{ Type=$script:type }
                         if ($script:type -eq 'Update') {
@@ -94,7 +98,7 @@ Describe 'Quick Deploy orchestration' {
                             foreach ($row in $rows) { $previous.Runtime[$row.Service] = @{ImageId=$row.ImageId;Container=$row.Service} }
                         }
                         return [pscustomobject]@{ Status='OK'; ImageStatus=$script:imageStatus; Identity=@{Uid=1000;Daemon='fixture'}
-                            Previous=$previous; Model=[pscustomobject]@{Services=$rows;ImageId=$rows[0].ImageId;Bindings=@()} }
+                            Previous=$previous; Model=[pscustomobject]@{Services=$rows;ImageId=$rows[0].ImageId;Bindings=@();BindPlan=$script:bindPlan} }
                     }
                     if ($script:recheckFailure -and $script:steps.Contains('confirm')) { return @{ Status = $script:recheckFailure } }
                     $port = if ($script:changed -and $script:steps.Contains('confirm')) { 8081 } else { 8080 }
@@ -120,6 +124,8 @@ Describe 'Quick Deploy orchestration' {
                     @{ Status = $script:imageVerificationStatus; ImageId = $script:builtId; Published = $false }
                 }
                 cleanup_build { @{ Status = $script:buildCleanupStatus; Published = $false } }
+                pull_image { @{ Status = $script:pullStatus; ImageId = $script:builtId; Published = $false } }
+                backup_binds { @{ Status = $(if ($script:bindBackupFailure) { 'BackupContentMismatch' } else { 'OK' }); Published = $false } }
                 apply { [pscustomobject]@{ Status = $script:applyStatus; Published = ($script:applyStatus -eq 'OK' -or
                             ($Request.ProjectServices -and $script:applyStatus -ceq 'ComposeUpFailed')) } }
                 observe {
@@ -133,7 +139,7 @@ Describe 'Quick Deploy orchestration' {
                 verify {
                     $script:lastVerification = $Request.Clone()
                     if ($Request.ProjectServices) {
-                        return @{Status='OK';Services=@(foreach ($row in $Request.Approved.Model.Services) {
+                        return @{Status='OK';Storage=@($Request.Approved.Model.Services.Mounts | Where-Object { $_ });Services=@(foreach ($row in $Request.Approved.Model.Services) {
                             [pscustomobject]@{ Service=$row.Service; Image=$row.Image; Container='c'*64; ImageId=$row.ImageId; Status='PASS'
                                 Version=@{Status='PASS';ResponseMatched=$true}
                                 Health=@{Status=$(if ($row.Service -ceq 'api') { $script:health } else { 'PASS' })} }
@@ -165,16 +171,34 @@ Describe 'Quick Deploy orchestration' {
         }
         Mock Invoke-RemoteFileTransfer {
             if ($HostAlias -cne 'selected' -or $Direction -ne 'Upload' -or $OverwritePolicy -ne 'FailIfExists' -or
-                $Destination -cnotmatch '^(?:/srv/fixture/\.devops-quick-[a-f0-9]{32}/compose\.yaml|/tmp/\.devops-quick-build-[a-f0-9]{32}/context\.tar\.gz)$') { throw 'Unsafe upload' }
+                $Destination -cnotmatch '^(?:/srv/fixture/\.devops-quick-[a-f0-9]{32}/(?:compose\.yaml|binds\.tar)|/tmp/\.devops-quick-build-[a-f0-9]{32}/context\.tar\.gz)$') { throw 'Unsafe upload' }
             if ($Destination.EndsWith('/context.tar.gz')) {
                 if ((Get-Item -LiteralPath $Source).Length -le 0) { throw 'Empty context archive' }
                 $script:steps.Add('upload context')
+            } elseif ($Destination.EndsWith('/binds.tar')) {
+                $script:steps.Add('upload binds')
             } else {
                 $script:uploadedCompose = [IO.File]::ReadAllText($Source)
                 $script:steps.Add('upload')
             }
             [pscustomobject]@{ Success = $script:transferSuccess; Status = 'TransferFailure'; Code = 'StreamFailed' }
         }
+    }
+
+    It 'blocks a single-service bind update before staging when the active bind backup fails' {
+        [IO.File]::WriteAllText($script:quickPlan.ComposeFile,
+            "services:`n  web:`n    image: fixture/demo:v2`n    volumes: ['./server.js:/app/server.js:ro']`n    ports: ['127.0.0.1:8080:80']")
+        [IO.File]::WriteAllText((Join-Path $TestDrive 'server.js'), 'reviewed')
+        $script:bindPlan = [pscustomobject]@{'server.js' = [pscustomobject]@{Action='Replace'}}
+        $script:bindBackupFailure = $true
+        $script:type = 'Update'
+        $result = Invoke-QuickDeploy -HostAlias selected -Plan $script:quickPlan -ConfirmDeployment $script:approve
+        $result.Stage | Should Be 'Backup'
+        $result.Status | Should Be 'FAILED'
+        $result.BackupVerified | Should Be $false
+        $script:preview.Storage[0].Target | Should Be '/app/server.js'
+        $script:preview.Storage[0].Action | Should Be 'Replace'
+        ($script:steps -join ',') | Should Match 'confirm,inspect,Create,Verify,backup_binds$'
     }
 
     Context 'Multi-service deployment' {
@@ -314,6 +338,22 @@ Describe 'Quick Deploy orchestration' {
         $result.Status | Should Be CANCELLED
         $result.ImageAction | Should Be 'Build settings required'
         ($script:steps -join ',') | Should Be 'inspect,preflight'
+    }
+
+    It 'pulls a missing image after approval and stops before backup when the pull fails' {
+        $script:type = 'Update'
+        $script:imageStatus = 'ImageUnavailable'
+        $cancelled = Invoke-QuickDeploy selected $script:quickPlan { $false }
+        $cancelled.Status | Should Be CANCELLED
+        ($script:steps -join ',') | Should Be 'inspect,preflight'
+
+        $script:steps.Clear()
+        $script:pullStatus = 'ImagePullFailed'
+        $result = Invoke-QuickDeploy selected $script:quickPlan $script:approve
+        $result.Stage | Should Be ImagePull
+        $result.Status | Should Be FAILED
+        $script:preview.IntendedImageId | Should Be 'PENDING PULL'
+        ($script:steps -join ',') | Should Be 'inspect,preflight,confirm,inspect,pull_image'
     }
 
     It 'keeps the authenticated sudo worker for build setup, preparation and image verification' {
@@ -606,15 +646,17 @@ Describe 'Quick Deploy orchestration' {
         ($script:steps -join ',') | Should Be 'inspect,preflight'
     }
 
-    It 'reports invalid Compose, a project conflict and a missing cached image separately' {
+    It 'reports invalid Compose and project conflicts before planning a missing image pull' {
         $script:inspectStatus = 'InvalidCompose'
         (Invoke-QuickDeploy selected $script:quickPlan $script:approve).Reason | Should Match 'Compose did not validate'
         $script:inspectStatus = 'ProjectConflict'
         (Invoke-QuickDeploy selected $script:quickPlan $script:approve).Reason | Should Match 'could not be attributed'
         $script:inspectStatus = 'OK'
         $script:imageStatus = 'ImageUnavailable'
-        (Invoke-QuickDeploy selected $script:quickPlan $script:approve).Reason | Should Match 'absent.*build context'
-        $script:steps.Contains('confirm') | Should Be $false
+        $result = Invoke-QuickDeploy selected $script:quickPlan $script:approve
+        $result.Status | Should Be SUCCESS
+        $script:preview.ImageAction | Should Be 'Pull on Ubuntu'
+        ($script:steps -join ',') | Should Match 'confirm,inspect,pull_image,prepare,upload,apply,verify,cleanup$'
     }
 
     It 'stops after an approved effective binding changes' {
@@ -746,6 +788,7 @@ Describe 'Quick Deploy orchestration' {
                     'HTTP health*' { if ($script:usingSaved) { '' } else { '/health' } }
                     'HTTP version*' { if ($script:usingSaved) { '' } else { '/version' } }
                     'Expected version*' { if ($script:expectations) { $script:expectations.Dequeue() } elseif ($script:usingSaved) { 'v2' } else { 'v1' } }
+                    'Retry Docker operations with sudo*' { 'y' }
                     'Local Windows build context*' { $script:context }
                     'Non-secret NAME=value build arguments*' { 'APP_VERSION=v2' }
                     'Approve the displayed Quick Deploy*' { $script:steps.Add('confirm'); $script:confirmRun }
@@ -778,6 +821,23 @@ Describe 'Quick Deploy orchestration' {
             ($script:lastVerification.ProjectServices.Image -join ',') | Should Be 'fixture/web:v1,fixture/api:v2'
             $script:expectations.Count | Should Be 0
             (Read-DeploymentProfileStore).Raw | Should Be $store.Raw
+        }
+
+        It 'saves a verified single-service storage deployment after the sudo worker closes' {
+            $script:releaseFile = $script:quickPlan.ComposeFile
+            [IO.File]::WriteAllText($script:releaseFile, $script:v1Compose + "`n    volumes: ['./server.js:/app/server.js:ro']")
+            [IO.File]::WriteAllText((Join-Path $TestDrive 'server.js'), 'reviewed')
+            $script:bindPlan = [pscustomobject]@{'server.js' = [pscustomobject]@{Action='Create'}}
+            $script:ordinaryFailure = @{ Status='PermissionDenied'; SudoSocket=$script:socketId; Uid=1000 }
+            $script:terminalApproved = $true
+            $script:menuQueue = [Collections.Generic.Queue[int]]::new()
+            @(16,3,2,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+            Start-DevOpsCLI
+            $profile = (Read-DeploymentProfileStore).Profiles[0]
+            $profile.Name | Should Be $script:profileName
+            $profile.Plan.ComposeFile | Should Be $script:releaseFile
+            ($script:steps -join ',') | Should Match 'confirm,inspect,prepare,upload,upload binds,apply,verify,cleanup$'
+            $script:terminal.HasExited | Should Be $true
         }
 
         It 'saves verified v1, reloads in fresh PowerShell, and gates a v2 update with unsaved overrides' {
@@ -862,7 +922,7 @@ Describe 'Quick Deploy orchestration' {
             Assert-MockCalled Read-Host -Scope It -Times 1 -Exactly -ParameterFilter { $Prompt -like 'Save deployment inputs*' }
         }
 
-        It 'uses a legacy profile with menu-entered build settings and persists them only on explicit save' {
+        It 'pulls a missing image for a legacy profile without asking for a build context' {
             $script:usingSaved = $true
             $script:imageStatus = 'ImageUnavailable'
             $script:type = 'Update'
@@ -875,15 +935,14 @@ Describe 'Quick Deploy orchestration' {
                 $script:menuQueue = [Collections.Generic.Queue[int]]::new()
                 @(16,3,1,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
                 Start-DevOpsCLI
-                ($script:steps -join ',') | Should Match 'confirm,inspect,prepare_build,upload context,build_image,verify_image,cleanup_build,Create,Verify,prepare,upload,apply,verify,cleanup$'
+                ($script:steps -join ',') | Should Match 'confirm,inspect,pull_image,Create,Verify,prepare,upload,apply,verify,cleanup$'
                 $saved = Read-DeploymentProfileStore
                 if (-not $answer) { $saved.Raw | Should Be $original.Raw }
                 else {
-                    $saved.Profiles[0].Plan.BuildContext | Should Be $script:context
-                    $saved.Profiles[0].Plan.Dockerfile | Should Be 'Dockerfile'
-                    $saved.Profiles[0].Plan.BuildArgs | Should Be 'APP_VERSION=v2'
+                    $saved.Profiles[0].Plan.BuildContext | Should BeNullOrEmpty
                 }
             }
+            Assert-MockCalled Read-Host -Scope It -Times 0 -Exactly -ParameterFilter { $Prompt -like 'Local Windows build context*' }
         }
 
         It 'requires a replacement for a stale SSH alias and preserves the saved profile when the run is cancelled' {
@@ -1011,16 +1070,45 @@ services:
         }
     }
 
-    It 'discovers the Node-style project and identifies its exact unmappable runtime dependency' {
+    It 'discovers read-only file and directory mounts and disables implicit host-directory creation' {
         $file = Join-Path $script:folder 'compose.yaml'
-        [IO.File]::WriteAllText($file, "services:`n  web:`n    image: node:24-alpine`n    working_dir: /app`n    command: [node, server.js]`n    volumes: ['./server.js:/app/server.js:ro']`n    ports: ['127.0.0.1:3000:3000']")
+        $text = @'
+services:
+  web:
+    image: node:24-alpine
+    ports: ['127.0.0.1:3000:3000']
+    volumes:
+      - './server demo.js:/app/server.js:ro'
+      - type: bind
+        source: './demo assets'
+        target: '/app/assets'
+        read_only: true
+'@
+        [IO.File]::WriteAllText($file, $text)
+        [IO.File]::WriteAllText((Join-Path $script:folder 'server demo.js'), 'node fixture')
+        $assets = [IO.Directory]::CreateDirectory((Join-Path $script:folder 'demo assets'))
+        [IO.File]::WriteAllText((Join-Path $assets.FullName 'nested file.txt'), 'assets fixture')
         Mock Read-Host { $script:folder }
         Select-QuickDeploySource | Should Be $file
         $model = Get-QuickDeployLocalModel @($file, 'node-example')
-        $model.Image | Should Be 'node:24-alpine'
-        $model.Ports[0].published | Should Be '3000'
-        $model.Blockers[0] | Should Match 'web.volumes.*server.js.*at /app/server.js'
-        $model.Runtime | Should BeNullOrEmpty
+        $model.Storage | Should Be $true
+        $model.BindInputs.'server demo.js'.Kind | Should Be 'File'
+        $model.BindInputs.'demo assets'.Kind | Should Be 'Directory'
+        $runtime = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($model.Runtime)) | ConvertFrom-Json
+        foreach ($mount in $runtime.services.web.volumes) {
+            $mount.read_only | Should Be $true
+            $mount.bind.create_host_path | Should Be $false
+        }
+        $archive = Join-Path $script:folder 'reviewed.tar'
+        Assert-QuickDeployBindInputs $file $model.BindInputs $archive
+        [IO.File]::WriteAllText((Join-Path $assets.FullName 'nested file.txt'), 'changed')
+        { Assert-QuickDeployBindInputs $file $model.BindInputs } | Should Throw 'changed after review'
+        [IO.File]::Delete((Join-Path $script:folder 'server demo.js'))
+        { Get-QuickDeployLocalModel @($file, 'node-example') } | Should Throw 'web server demo.js -> /app/server.js'
+        [IO.File]::WriteAllText($file, $text.Replace('./server demo.js', '../server.js'))
+        { Get-QuickDeployLocalModel @($file, 'node-example') } | Should Throw 'web, /app/server.js'
+        [IO.File]::WriteAllText($file, $text.Replace(':/app/server.js:ro', ':/app/server.js:rw'))
+        { Get-QuickDeployLocalModel @($file, 'node-example') } | Should Throw 'read-only bind'
     }
 }
 
@@ -1059,10 +1147,20 @@ Describe 'Quick Deploy SSH worker envelope' {
         }
         $source = [Text.Encoding]::UTF8.GetBytes('private fixture value')
         (Invoke-QuickDeployWorker -HostAlias selected -Request @{ Action = 'inspect'; Length = $source.Length } -Source $source).Status | Should Be OK
-        $script:received | Should Be 'private fixture value'
+        ($script:received -cmatch '(?:\A|\n)private fixture value\z') | Should Be $true
         $script:envelope | Should Not Match 'private fixture value|["\r\n]'
         $script:envelope.Length | Should BeLessThan 28000
         Assert-MockCalled Invoke-SSHCommand -Scope It -Times 1 -Exactly -ParameterFilter { $BatchMode -and $NoRemoteTerminal -and $HostAlias -eq 'selected' }
+    }
+
+    It 'frames an oversized worker envelope for the binary SSH stream' {
+        $header = $null
+        $worker = 'x' + ('W' * 29000)
+        $command = New-QuickDeployCommand $worker @{ Action = 'inspect'; Length = 10 } -StreamHeader ([ref]$header)
+        $frame = [Text.Encoding]::ASCII.GetString($header)
+        ($frame -cmatch '\AxW{29000} [A-Za-z0-9+/=]+\n\z') | Should Be $true
+        $command | Should Not Match 'W{10}|["\r\n]'
+        $command.Length | Should BeLessThan 28000
     }
 
     It 'opens one terminal while relaying inspection and verification over non-terminal SSH' {
@@ -1079,7 +1177,7 @@ Describe 'Quick Deploy SSH worker envelope' {
                 $inputPipe = [IO.MemoryStream]::new()
                 $outputPipe = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($output))
                 & $StreamAction $inputPipe $outputPipe
-                $script:relayed = [Text.Encoding]::UTF8.GetString($inputPipe.ToArray())
+                if ($null -eq $script:relayed) { $script:relayed = [Text.Encoding]::UTF8.GetString($inputPipe.ToArray()) }
             }
             [pscustomobject]@{ ExitCode = 0; Success = $true; Output = $output; StreamFailed = $false }
         }
@@ -1092,7 +1190,7 @@ Describe 'Quick Deploy SSH worker envelope' {
         $session.Terminal.HasExited = $true
         $request.Action = 'observe'
         (Invoke-QuickDeployWorker selected $request -InteractiveAuthentication -SudoSession $session).Status | Should Be SudoSessionLost
-        $script:relayed | Should Be 'private fixture value'
+        ($script:relayed -cmatch '(?:\A|\n)private fixture value\z') | Should Be $true
         $script:terminalCommand | Should Match '^timeout --foreground --kill-after=3s 900s bash'
         $script:terminalCommand | Should Not Match 'private fixture value'
         Assert-MockCalled Invoke-SSHCommand -Scope It -Times 1 -Exactly -ParameterFilter { $QuickDeployTerminal }
