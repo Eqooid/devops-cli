@@ -3,7 +3,7 @@
 See the [Quick Deploy user guide](user/quick-deploy.md) for menu navigation,
 supported Compose syntax, inputs, and HTTP verification.
 
-## Integration
+## Single-service integration
 
 `Invoke-QuickDeploy` accepts an already-selected SSH alias, a plan, and a
 `ConfirmDeployment` script block that must explicitly return Boolean `$true`.
@@ -80,6 +80,94 @@ prompted several times. A Windows menu run with the v2 plan displayed one Ubuntu
 password prompt in the original terminal. That run cancelled at the prompt,
 before authentication or deployment confirmation. The demo's `/health` passed
 afterward and `/version` still returned `v1`.
+
+### T25b runtime mount verification
+
+Verified against T25b commit `2f82d09` with Docker Compose
+v2.31.0-desktop.2. The user guide explicitly excludes runtime mounts.
+
+| Layout | Native Compose config | T25b Quick Deploy |
+| --- | --- | --- |
+| `./server.js:/app/server.js:ro` | Reports type `bind`, source `./server.js` with path resolution disabled, target `/app/server.js`, and `read_only: true`. | Unsupported. Discovery identifies the source and target and returns no runtime document. The existing Node fixture asserts this. |
+| `./assets:/app/assets:ro` | Reports a read-only bind with a relative source. | Unsupported. The same discovery blocker applies to the directory. |
+| `data:/app/data` with a top-level `volumes: {data: {}}` declaration | Reports type `volume` and source `data`. | Unsupported. Discovery rejects `project.volumes`, and the worker rejects a Docker volume labeled for the project during snapshot. |
+
+The local resolver accepts the bind syntax for discovery, then blocks both
+bind cases before transfer. The menu stops when the resolver reports a
+blocker. The Ubuntu worker independently rejects mounts in both the input
+document and effective model, and requires the running container's mount
+list to be empty. [Local resolver](../src/SSH/Remote/Deployment/ResolveQuickDeployCompose.py) ·
+[Menu](../src/SSH/Remote/Show-DeploymentMenu.ps1) ·
+[Ubuntu worker](../src/SSH/Remote/Deployment/RemoteQuickDeploy.py)
+
+For supported plans, the runtime T22 transfer sends only the Compose document
+to `<target>/.devops-quick-<token>/compose.yaml`. The worker checks the staged
+bytes and effective model, publishes `<target>/compose.yaml`, and runs Compose
+with `--project-directory <target>`. An optional upload of a Docker build
+context goes to separate staging for the image build. Build staging does not
+publish individual source files into the deployment directory.
+[Transfer and orchestration](../src/SSH/Remote/Invoke-QuickDeploy.ps1) ·
+[Staging and apply](../src/SSH/Remote/Deployment/RemoteQuickDeploy.py)
+
+For example, a relative bind under target `/srv/quick-deploy-demo` would need
+the regular file `/srv/quick-deploy-demo/server.js` to appear as
+`/app/server.js` with write access disabled. T25b sends no file to that path
+and starts no container from this plan. The relative source and read-only flag
+were observed only in Compose config output. Live Ubuntu mount behavior is
+unverified.
+
+### Update backup coverage
+
+In a supported image-based update, Quick Deploy selects the previous remote
+`compose.yaml` as the sole backup source. T23b creates the backup and then
+independently verifies the published archive. Either failure stops the update
+before deployment staging. Under the deployment lock, the worker compares the
+archived file's SHA-256 with the approved previous file's digest before
+replacing the active file. The Quick Deploy orchestration and worker tests
+exercise the ordering, backup failures, and mismatched archived bytes.
+The Ubuntu backup fixture also compares the archived bytes with the source
+files and rejects a corrupted copy on independent verification.
+[Orchestration tests](../tests/SSH/Remote/QuickDeploy.Tests.ps1) ·
+[Quick Deploy worker tests](../tests/SSH/Remote/QuickDeployWorker.Tests.py) ·
+[Backup worker fixture](../tests/SSH/Remote/RemoteBackupWorker.Tests.sh)
+
+T25b has no supported update that overwrites a bind-mounted file. Its backup
+verification covers the previous Compose document only.
+
+### Mount-free fixture for T25c acceptance
+
+The [fixture](../tests/fixtures/t25c) packages `server.js` in each image.
+The service name is built into the image so web and API have distinct image
+configurations even at v1. Both files use the same loopback bindings and default network. Release
+two changes the API tag and its build-time release value. The runtime web
+configuration is identical.
+
+1. On a disposable Ubuntu Docker target with ports 18080 and 18081 available,
+   use **Enter Deployment Details** and select `compose-v1.yaml` from the fixture.
+   Choose a dedicated directory and stable project name. For each service enter
+   `/health` and `/version`. Expect `web-v1` and `api-v1`.
+2. Approve once and record each reported container ID, image ID and HTTP result.
+   Save the verified profile. Choose **Use Saved Profile**, select
+   `compose-v2.yaml` and change the API version expectation to `api-v2`.
+3. Check that the plan says Update, with web unchanged and API changing.
+   Record the SHA-256 of the active remote Compose file. After confirmation,
+   compare that digest to the archived Compose file at the reported backup
+   location. Verify web retained both IDs and its v1 response while API now
+   serves v2 from the approved image.
+4. In an isolated v1 run, fail required backup creation or verification and
+   confirm the active digest and both original containers and responses persist.
+
+**Verification status, 2026-12-07.** Native Compose resolved both fixture
+releases. The web service hash matched across releases and the API hash
+changed. Windows menu fixtures exercised both entry points, one confirmation,
+the saved project identity and the required update backup. Ubuntu worker
+fixtures checked the previous archive bytes, blocked replacement on mismatch
+or image drift, and rejected replacement of an unchanged container.
+
+Live two-service acceptance is pending. The local Windows Docker daemon was
+unavailable and the local Ubuntu WSL distribution had no usable Docker daemon.
+There are no live container IDs, image IDs, HTTP responses or backup ID for
+this fixture. Steps 1–4 above remain for a disposable SSH-accessible target.
 
 ## Interactive Docker sudo retry
 

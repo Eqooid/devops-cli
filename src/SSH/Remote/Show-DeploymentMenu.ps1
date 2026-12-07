@@ -162,32 +162,8 @@ function Read-QuickDeployValue {
     $Default
 }
 
-function Read-QuickDeployPlan {
-    param([System.Collections.IDictionary]$Defaults, [switch]$EditBuildSettings, [ref]$ResolvedCompose)
-
-    $path = Select-QuickDeploySource $Defaults.ComposeFile
-    if (-not $path) { return }
-    Write-Host "Using $path as the only Compose file. Automatic overrides and .env loading are disabled."
-    $project = $Defaults.Project
-    if (-not $project) {
-        $project = ([IO.DirectoryInfo]([IO.Path]::GetDirectoryName($path))).Name.ToLowerInvariant() -replace '[^a-z0-9_-]', ''
-        $project = $project.TrimStart([char[]]'_-')
-    }
-    $project = Read-QuickDeployValue 'Stable Compose project name' $project
-    if ($project -cnotmatch '\A[a-z0-9][a-z0-9_-]{0,62}\z') { throw 'Supply a valid stable Compose project name.' }
-    $model = Get-QuickDeployLocalModel @($path, $project)
-    if (-not $model.Image -and -not $model.Blockers) {
-        $savedTag = if ($Defaults.ComposeFile -eq $path) { $Defaults.Image }
-        $image = Read-QuickDeployValue 'Docker image tag to build for this release' $savedTag
-        if (-not $image) { return }
-        $model = Get-QuickDeployLocalModel @($path, $project, $image)
-    }
-    if ($model.Blockers) {
-        $ports = ($model.Ports | ForEach-Object { "$($_.published) -> $($_.target)/tcp" }) -join ', '
-        throw "Selected service $($model.Service), image $($model.Image), ports $ports. $($model.Blockers -join ' ')"
-    }
-    $plan = @{ ComposeFile = $path; Project = $project; Service = $model.Service; Image = $model.Image }
-    $plan.TargetDirectory = Read-QuickDeployValue 'Canonical absolute Ubuntu deployment directory' $Defaults.TargetDirectory
+function Read-QuickDeployProbe {
+    param($model, $Defaults, $plan)
     $ports = @($model.Ports)
     $port = $ports[0]
     if ($ports.Count -gt 1) {
@@ -211,6 +187,54 @@ function Read-QuickDeployPlan {
         $plan.VersionPath = $version
         $plan.ExpectedVersion = Read-QuickDeployValue 'Expected version response body' $Defaults.ExpectedVersion
     }
+    $true
+}
+
+function Read-QuickDeployPlan {
+    param([System.Collections.IDictionary]$Defaults, [switch]$EditBuildSettings, [ref]$ResolvedCompose)
+
+    $path = Select-QuickDeploySource $Defaults.ComposeFile
+    if (-not $path) { return }
+    Write-Host "Using $path as the only Compose file. Automatic overrides and .env loading are disabled."
+    $project = $Defaults.Project
+    if (-not $project) {
+        $project = ([IO.DirectoryInfo]([IO.Path]::GetDirectoryName($path))).Name.ToLowerInvariant() -replace '[^a-z0-9_-]', ''
+        $project = $project.TrimStart([char[]]'_-')
+    }
+    $project = Read-QuickDeployValue 'Stable Compose project name' $project
+    if ($project -cnotmatch '\A[a-z0-9][a-z0-9_-]{0,62}\z') { throw 'Supply a valid stable Compose project name.' }
+    $model = Get-QuickDeployLocalModel @($path, $project)
+    if ($model.Services.Count -le 1 -and -not $model.Image -and -not $model.Blockers) {
+        $savedTag = if ($Defaults.ComposeFile -eq $path) { $Defaults.Image }
+        $image = Read-QuickDeployValue 'Docker image tag to build for this release' $savedTag
+        if (-not $image) { return }
+        $model = Get-QuickDeployLocalModel @($path, $project, $image)
+    }
+    if ($model.Blockers) {
+        $ports = ($model.Ports | ForEach-Object { "$($_.published) -> $($_.target)/tcp" }) -join ', '
+        throw "Selected service $($model.Service), image $($model.Image), ports $ports. $($model.Blockers -join ' ')"
+    }
+    $plan = @{ ComposeFile = $path; Project = $project; Service = $model.Service; Image = $model.Image }
+    $plan.TargetDirectory = Read-QuickDeployValue 'Canonical absolute Ubuntu deployment directory' $Defaults.TargetDirectory
+    if ($model.Services.Count -gt 1) {
+        $saved = @()
+        if ($Defaults.ServiceProbes) { $saved = (ConvertFrom-Json $Defaults.ServiceProbes) }
+        $probes = @(foreach ($item in $model.Services) {
+            $values = @{ Service = $item.Service; Image = $item.Image }
+            $prior = $saved | Where-Object Service -ceq $item.Service
+            if (-not $prior -and $Defaults.Service -ceq $item.Service) { $prior = $Defaults }
+            if ($item.Ports.Count -and -not (Read-QuickDeployProbe $item $prior $values)) { return }
+            [pscustomobject]$values
+        })
+        if ($probes.Count -ne $model.Services.Count) { return }
+        $plan.ServiceProbes = ConvertTo-Json -InputObject $probes -Compress
+        $plan.Service = $probes[0].Service
+        $plan.Image = $probes[0].Image
+        $plan.HealthPath = if ($probes[0].HealthPath) { $probes[0].HealthPath } else { '/' }
+        if ($ResolvedCompose) { $ResolvedCompose.Value = $model }
+        return $plan
+    }
+    if (-not (Read-QuickDeployProbe $model $Defaults $plan)) { return }
     $settings = @{}
     if ($model.Build.BuildContext) {
         foreach ($prop in $model.Build.PSObject.Properties) { $settings[$prop.Name] = $prop.Value }
@@ -406,12 +430,13 @@ function Show-QuickDeployAction {
         @{ BuildContext = $inputs.BuildContext; Dockerfile = $inputs.Dockerfile; BuildArgs = $inputs.BuildArgs }
     } -ConfirmDeployment {
         param($preview, [scriptblock]$readTerminalConfirmation)
-        $preview | Format-List | Out-Host
+        $preview | Select-Object -Property * -ExcludeProperty Services | Format-List | Out-Host
+        if ($preview.Services) { $preview.Services | Format-List | Out-Host }
         if ($readTerminalConfirmation) { & $readTerminalConfirmation }
         else { Read-DeploymentChoice 'Approve the displayed Quick Deploy and its remote writes?' }
     }
-    $result | Select-Object -Property * -ExcludeProperty Preflight, Health, Version, Observation | Format-List | Out-Host
-    foreach ($name in @('Health', 'Version', 'Observation')) {
+    $result | Select-Object -Property * -ExcludeProperty Preflight, Health, Version, Observation, Services | Format-List | Out-Host
+    foreach ($name in @('Health', 'Version', 'Observation','Services')) {
         if ($result.$name) {
             Write-Host $name
             $result.$name | Format-List | Out-Host

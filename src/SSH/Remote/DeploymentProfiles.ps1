@@ -30,6 +30,7 @@ function New-DeploymentProfileRecord {
         HealthPath = $Plan.HealthPath
     }
     if ($Plan.ProbePort) { $inputs.ProbePort = $Plan.ProbePort }
+    if ($Plan.ServiceProbes) { $inputs.ServiceProbes = $Plan.ServiceProbes }
     if ($Plan.VersionPath -or $Plan.ExpectedVersion) {
         $inputs.VersionPath = $Plan.VersionPath
         $inputs.ExpectedVersion = $Plan.ExpectedVersion

@@ -78,6 +78,24 @@ Describe 'Quick Deploy orchestration' {
                     $script:lastCompose = [Text.Encoding]::UTF8.GetString($Source)
                     if (-not $Request.SudoSocket -and $script:ordinaryFailure) { return $script:ordinaryFailure }
                     if ($Request.SudoSocket -and $script:privilegedFailure) { return $script:privilegedFailure }
+                    if ($Request.ProjectServices) {
+                        $rows = @(foreach ($s in $Request.ProjectServices) {
+                            [pscustomobject]@{ Service = $s.Service; Image = $s.Image; ImageStatus = $script:imageStatus
+                                ImageId = $(if ($script:imageStatus -ceq 'OK') { $script:cachedId })
+                                Bindings = @(); ServiceHash = $s.Service; ConfigDigest = $s.Image }
+                        })
+                        $previous = @{ Type=$script:type }
+                        if ($script:type -eq 'Update') {
+                            $previous.Model = @{Services=@(foreach ($row in $rows) {
+                                [pscustomobject]@{ Service=$row.Service; Image=$row.Image.Replace(':v2',':v1')
+                                    ConfigDigest=$row.Image.Replace(':v2',':v1') }
+                            }); Bindings=@(); FileHash='f'*64}
+                            $previous.Runtime = @{}
+                            foreach ($row in $rows) { $previous.Runtime[$row.Service] = @{ImageId=$row.ImageId;Container=$row.Service} }
+                        }
+                        return [pscustomobject]@{ Status='OK'; ImageStatus=$script:imageStatus; Identity=@{Uid=1000;Daemon='fixture'}
+                            Previous=$previous; Model=[pscustomobject]@{Services=$rows;ImageId=$rows[0].ImageId;Bindings=@()} }
+                    }
                     if ($script:recheckFailure -and $script:steps.Contains('confirm')) { return @{ Status = $script:recheckFailure } }
                     $port = if ($script:changed -and $script:steps.Contains('confirm')) { 8081 } else { 8080 }
                     $previous = @{ Type = $script:type }
@@ -93,7 +111,7 @@ Describe 'Quick Deploy orchestration' {
                 }
                 build_inputs { @{ Status = 'OK'; BuildContext = $script:context; Dockerfile = 'Dockerfile'; BuildArgs = 'APP_VERSION=v2' } }
                 build_image {
-                    if ($Request.BuildArgs[0] -cne 'APP_VERSION=v2' -or $Request.Dockerfile -cne 'Dockerfile' -or
+                    if ((-not $Request.ProjectServices -and $Request.BuildArgs[0] -cne 'APP_VERSION=v2') -or $Request.Dockerfile -cne 'Dockerfile' -or
                         $Request.ArchiveHash -cnotmatch '^[a-f0-9]{64}$') { throw 'Wrong build inputs' }
                     @{ Status = $script:buildStatus; BuildDigests = @($script:cachedId, $script:builtId); Published = $false }
                 }
@@ -102,10 +120,25 @@ Describe 'Quick Deploy orchestration' {
                     @{ Status = $script:imageVerificationStatus; ImageId = $script:builtId; Published = $false }
                 }
                 cleanup_build { @{ Status = $script:buildCleanupStatus; Published = $false } }
-                apply { [pscustomobject]@{ Status = $script:applyStatus; Published = $script:applyStatus -eq 'OK' } }
-                observe { [pscustomobject]@{ Status = 'OK'; ActiveFile = 'Approved'; Container = 'Running' } }
+                apply { [pscustomobject]@{ Status = $script:applyStatus; Published = ($script:applyStatus -eq 'OK' -or
+                            ($Request.ProjectServices -and $script:applyStatus -ceq 'ComposeUpFailed')) } }
+                observe {
+                    if ($Request.ProjectServices) {
+                        return @{ Status='OK'; ActiveFile='Approved'; Services=@(foreach ($spec in $Request.ProjectServices) {
+                            [pscustomobject]@{Service=$spec.Service; State=$(if ($spec.Service -eq 'api') { 'RunningImageMismatch' } else { 'Running' })}
+                        }) }
+                    }
+                    [pscustomobject]@{ Status = 'OK'; ActiveFile = 'Approved'; Container = 'Running' }
+                }
                 verify {
                     $script:lastVerification = $Request.Clone()
+                    if ($Request.ProjectServices) {
+                        return @{Status='OK';Services=@(foreach ($row in $Request.Approved.Model.Services) {
+                            [pscustomobject]@{ Service=$row.Service; Image=$row.Image; Container='c'*64; ImageId=$row.ImageId; Status='PASS'
+                                Version=@{Status='PASS';ResponseMatched=$true}
+                                Health=@{Status=$(if ($row.Service -ceq 'api') { $script:health } else { 'PASS' })} }
+                        })}
+                    }
                     [pscustomobject]@{
                         Status = $script:verifyStatus; Runtime = @{ ImageId = $Request.Approved.Model.ImageId }
                         Health = @{ Status = $script:health; Attempts = 1; HttpStatus = 200 }
@@ -141,6 +174,89 @@ Describe 'Quick Deploy orchestration' {
                 $script:steps.Add('upload')
             }
             [pscustomobject]@{ Success = $script:transferSuccess; Status = 'TransferFailure'; Code = 'StreamFailed' }
+        }
+    }
+
+    Context 'Multi-service deployment' {
+        BeforeEach {
+            $fixture = Join-Path $root 'tests/fixtures/t25c'
+            Copy-Item "$fixture/*" -Destination $script:context
+            $script:projectFixturePath = Join-Path $script:context 'compose-v1.yaml'
+            Mock Read-Host {
+                if ($Prompt -like 'Local Compose*') { return $script:projectFixturePath }
+                if ($Prompt -like 'HTTP health path*') { return '/health' }
+                ''
+            }
+            $script:projectDefaults = @{Project='app';TargetDirectory='/srv/fixture'}
+            $script:projectModel = $null
+            $script:projectPlan = Read-QuickDeployPlan $script:projectDefaults -ResolvedCompose ([ref]$script:projectModel)
+        }
+
+        It 'reviews both images under one confirmation' {
+            $result = Invoke-QuickDeploy selected $script:projectPlan $script:approve -ResolvedCompose $script:projectModel
+            $result.Status | Should Be SUCCESS
+            ($script:preview.Services.Image -join ',') | Should Be 'fixture/web:v1,fixture/api:v1'
+            @($script:steps | Where-Object { $_ -eq 'confirm' }).Count | Should Be 1
+            (New-DeploymentProfileRecord ('e'*32) 'Project' selected $script:projectPlan).Plan.ServiceProbes | Should Be $script:projectPlan.ServiceProbes
+        }
+
+        It 'blocks cancellation and required backup failure before staging' {
+            $script:steps.Clear()
+            $cancelled = Invoke-QuickDeploy selected $script:projectPlan { $false } -ResolvedCompose $script:projectModel
+            $cancelled.Status | Should Be CANCELLED
+            ($script:steps -join ',') | Should Be 'inspect,preflight'
+            $script:type = 'Update'
+            foreach ($failure in 'Create','Verify') {
+                $script:steps.Clear()
+                $script:backupFailure = $failure
+                $blocked = Invoke-QuickDeploy selected $script:projectPlan $script:approve -ResolvedCompose $script:projectModel
+                $blocked.Stage | Should Be Backup
+                $blocked.Success | Should Be $false
+                $script:steps.Contains('apply') | Should Be $false
+                $script:steps.Contains('upload') | Should Be $false
+            }
+        }
+
+        It 'plans an API-only update and reports a failed project apply' {
+            $script:type = 'Update'
+            $script:projectFixturePath = Join-Path $script:context 'compose-v2.yaml'
+            $update = Read-QuickDeployPlan $script:projectPlan -ResolvedCompose ([ref]$script:projectModel)
+            $script:steps.Clear()
+            $result = Invoke-QuickDeploy selected $update $script:approve -ResolvedCompose $script:projectModel
+            $result.DeploymentOutcome | Should Be VERIFIED
+            $result.BackupVerified | Should Be $true
+            ($script:preview.Services | Where-Object Service -eq 'web').Change | Should Be Unchanged
+            ($script:preview.Services | Where-Object Service -eq 'api').Change | Should Be Update
+            ($script:steps -join ',') | Should Match 'Create,Verify,prepare,upload,apply,verify'
+            $script:applyStatus = 'ComposeUpFailed'
+            $result = Invoke-QuickDeploy selected $update $script:approve -ResolvedCompose $script:projectModel
+            $result.Stage | Should Be Apply
+            $result.Reason | Should Match 'web.*api'
+            ($result.Services | Where-Object Service -eq 'api').State | Should Be RunningImageMismatch
+            $result.BackupVerified | Should Be $true
+            $result.DeploymentOutcome | Should Be UNVERIFIED
+            $result.Success | Should Be $false
+        }
+
+        It 'builds a shared image once and reports a failed API probe' {
+            [IO.File]::WriteAllText($script:projectFixturePath, [IO.File]::ReadAllText($script:projectFixturePath).Replace('fixture/api:v1','fixture/web:v1').Replace('SERVICE: api','SERVICE: web'))
+            $script:projectPlan = Read-QuickDeployPlan $script:projectDefaults -ResolvedCompose ([ref]$script:projectModel)
+            $script:imageStatus = 'ImageUnavailable'
+            $script:health = 'FAIL'
+            $result = Invoke-QuickDeploy selected $script:projectPlan $script:approve -ResolvedCompose $script:projectModel
+            $result.Reason | Should Match 'api.*HTTP health check failed'
+            $result.Success | Should Be $false
+            @($script:steps | Where-Object { $_ -eq 'build_image' }).Count | Should Be 1
+            $result.Services.Count | Should Be 2
+        }
+
+        It 'blocks conflicting builds for the same image before inspection' {
+            $other = Join-Path $script:context 'compose-v2.yaml'
+            [IO.File]::WriteAllText($script:projectFixturePath, [IO.File]::ReadAllText($other).Replace('fixture/api:v2','fixture/web:v1'))
+            $script:projectPlan = Read-QuickDeployPlan $script:projectDefaults -ResolvedCompose ([ref]$script:projectModel)
+            $blocked = Invoke-QuickDeploy selected $script:projectPlan $script:approve -ResolvedCompose $script:projectModel
+            $blocked.Reason | Should Match 'web and api have conflicting builds'
+            $script:steps.Count | Should Be 0
         }
     }
 
@@ -604,6 +720,8 @@ Describe 'Quick Deploy orchestration' {
             $script:v2Path = Join-Path $TestDrive 'compose-v2.yaml'
             [IO.File]::WriteAllText($script:v2Path, $script:v1Compose.Replace(':v1', ':v2'))
             $script:usingSaved = $false
+            $script:releaseFile = $null
+            $script:expectations = $null
             $script:confirmRun = 'y'
             $script:saveChoice = 'y'
             $script:profileName = 'quick-deploy-demo'
@@ -619,7 +737,7 @@ Describe 'Quick Deploy orchestration' {
             Mock Write-DevOpsMessage { $script:messages.Add($Message) }
             Mock Read-Host {
                 switch -Wildcard ($Prompt) {
-                    'Local Compose*' { if ($script:usingSaved) { '' } else { './candidate.yaml' } }
+                    'Local Compose*' { if ($script:releaseFile) { $script:releaseFile } elseif ($script:usingSaved) { '' } else { './candidate.yaml' } }
                     'Enter a replacement local Compose*' { $script:v2Path }
                     'Canonical absolute*' { if ($script:usingSaved) { '' } else { $script:quickPlan.TargetDirectory } }
                     'Stable Compose*' { if ($script:usingSaved) { '' } else { $script:quickPlan.Project } }
@@ -627,7 +745,7 @@ Describe 'Quick Deploy orchestration' {
                     'Docker image*' { if ($script:usingSaved) { 'fixture/demo:v2' } else { 'fixture/demo:v1' } }
                     'HTTP health*' { if ($script:usingSaved) { '' } else { '/health' } }
                     'HTTP version*' { if ($script:usingSaved) { '' } else { '/version' } }
-                    'Expected version*' { if ($script:usingSaved) { 'v2' } else { 'v1' } }
+                    'Expected version*' { if ($script:expectations) { $script:expectations.Dequeue() } elseif ($script:usingSaved) { 'v2' } else { 'v1' } }
                     'Local Windows build context*' { $script:context }
                     'Non-secret NAME=value build arguments*' { 'APP_VERSION=v2' }
                     'Approve the displayed Quick Deploy*' { $script:steps.Add('confirm'); $script:confirmRun }
@@ -636,6 +754,30 @@ Describe 'Quick Deploy orchestration' {
                     default { '' }
                 }
             }
+        }
+
+        It 'runs both multi-service releases through the manual and saved-profile menu entries' {
+            $script:releaseFile = Join-Path $root 'tests/fixtures/t25c/compose-v1.yaml'
+            $script:expectations = [Collections.Generic.Queue[string]]::new()
+            foreach ($body in 'web-v1','api-v1','web-v1','api-v2') { $script:expectations.Enqueue($body) }
+            $script:menuQueue = [Collections.Generic.Queue[int]]::new()
+            @(16,3,2,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+            Start-DevOpsCLI
+            $store = Read-DeploymentProfileStore
+            $store.Profiles.Count | Should Be 1
+            $script:type = 'Update'
+            $script:usingSaved = $true
+            $script:saveChoice = ''
+            $script:releaseFile = Join-Path $root 'tests/fixtures/t25c/compose-v2.yaml'
+            $script:steps.Clear()
+            @(16,3,1,1,0,0,0) | ForEach-Object { $script:menuQueue.Enqueue($_) }
+            Start-DevOpsCLI
+            ($script:steps -join ',') | Should Be 'inspect,preflight,confirm,inspect,Create,Verify,prepare,upload,apply,verify,cleanup'
+            $script:lastVerification.Directory | Should Be $store.Profiles[0].Plan.TargetDirectory
+            $script:lastVerification.Project | Should Be $store.Profiles[0].Plan.Project
+            ($script:lastVerification.ProjectServices.Image -join ',') | Should Be 'fixture/web:v1,fixture/api:v2'
+            $script:expectations.Count | Should Be 0
+            (Read-DeploymentProfileStore).Raw | Should Be $store.Raw
         }
 
         It 'saves verified v1, reloads in fresh PowerShell, and gates a v2 update with unsaved overrides' {
@@ -852,12 +994,12 @@ services:
         $runtime.services.api.PSObject.Properties.Name -contains 'build' | Should Be $false
     }
 
-    It 'identifies malformed, incomplete, multi-service and unmappable projects before SSH' {
+    It 'identifies malformed, incomplete and unmappable projects before SSH' {
         $file = Join-Path $script:folder 'arbitrary.yaml'
         foreach ($fixture in @(
             @{ Text = 'services: ['; Error = 'Invalid Compose YAML' },
             @{ Text = 'jobs: {}'; Error = 'services mapping' },
-            @{ Text = 'services: {one: {}, two: {}}'; Error = 'one, two' },
+            @{ Text = 'services: {one: {}, two: {}}'; Error = 'Compose config rejected' },
             @{ Text = $script:text.Replace('fixture/app:v2', 'example:${RELEASE:?set release}'); Error = 'RELEASE' },
             @{ Text = $script:text + "`n" + '    environment: {FEATURE: "${MISSING_OPTION}"}'; Error = 'MISSING_OPTION' },
             @{ Text = $script:text + "`n    env_file: ../private.env"; Error = 'gateway.env_file' },

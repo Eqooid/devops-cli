@@ -1,4 +1,4 @@
-"""Validate and deploy a single local-image Compose service on Ubuntu."""
+"""Validate, deploy and verify a local-image Compose project on Ubuntu."""
 
 import contextlib
 import hashlib
@@ -43,16 +43,16 @@ def serialized(value):
     return json.dumps(value, sort_keys=True).encode("ascii")
 
 
-def validate_source(data):
+def validate_source(data, project=False):
     require(0 < len(data) <= MAX_FILE, 'InvalidCompose')
     if data.startswith(b'{'):
         # Local Compose discovery freezes one self-contained service as JSON (valid YAML).
         parsed = json.loads(data)
         require(set(parsed) == {'services'} and isinstance(parsed['services'], dict) and
-                len(parsed['services']) == 1, 'UnsupportedComposeSource')
-        name, service = next(iter(parsed['services'].items()))
-        require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}', name) and isinstance(service, dict)
-                and set(service) <= RUNTIME_FIELDS, 'UnsupportedComposeSource')
+                parsed['services'] and (project or len(parsed['services']) == 1), 'UnsupportedComposeSource')
+        for name, service in parsed['services'].items():
+            require(re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}', name) and isinstance(service, dict)
+                    and set(service) <= RUNTIME_FIELDS | ({'depends_on'} if project else set()), 'UnsupportedComposeSource')
         return
     # Restrict the YAML syntax before Compose can resolve includes, extends or external files.
     scalar = r'''(?:"[^"\\]*"|'[^']*'|[A-Za-z0-9_./:@$+{}?=, -]+)'''
@@ -77,28 +77,28 @@ RUNTIME_FIELDS = {'image', 'ports', 'environment', 'restart', 'pull_policy', 'co
                   'working_dir', 'healthcheck'}
 
 
-def validate_model(model, project, service, image=None, probe_port=None):
+def validate_model(model, project, service, image=None, probe_port=None, project_mode=False):
     services = model.get('services', {})
     networks = model.get('networks', {})
     network = networks.get('default', {})
-    require(model.get('name') == project and set(services) == {service} and
+    require(model.get('name') == project and (project_mode or set(services) == {service}) and
             set(model) <= {'name', 'services', 'networks'} and
             set(networks) == {'default'} and network.get('name') == project + '_default' and
             set(network) <= {'name', 'ipam'} and not network.get('ipam'), 'UnsupportedComposeModel')
     settings = services[service]
-    require(set(settings) <= RUNTIME_FIELDS | {'networks'} and
+    require(set(settings) <= RUNTIME_FIELDS | {'networks'} | ({'depends_on'} if project_mode else set()) and
             settings.get('networks') == {'default': None} and
             settings.get('pull_policy', 'never') == 'never', 'UnsupportedComposeModel')
     reference = settings.get('image', '')
     require(re.fullmatch(IMAGE_REF, reference), 'InvalidImageReference')
     require(image is None or image == reference, 'ImageReferenceMismatch')
     ports = settings.get('ports', [])
-    require(ports, 'UnsupportedPortBinding')
+    require(ports or project_mode, 'UnsupportedPortBinding')
     bindings = [port_binding(port) for port in ports]
     require(len({b['Port'] for b in bindings}) == len(bindings), 'UnsupportedPortBinding')
     selected = next((b for b in bindings if not probe_port or str(b['Port']) == str(probe_port)), None)
-    require(selected, 'UnsupportedPortBinding')
-    return dict(**selected, Image=reference, Bindings=bindings, ModelHash=digest(serialized(model)))
+    require(selected or (project_mode and not ports and not probe_port), 'UnsupportedPortBinding')
+    return dict(**(selected or {}), Image=reference, Bindings=bindings, ModelHash=digest(serialized(model)))
 
 
 def port_binding(port):
@@ -347,19 +347,28 @@ class Deployment:
         if not ids:
             return None
         require(all(re.fullmatch(rb"[0-9a-f]{64}", cid) for cid in ids), 'InvalidDockerOutput')
-        require(len(ids) == 1, 'ProjectConflict')
+        if len(ids) != 1:
+            names = self.docker('container', 'inspect', '--format',
+                                '{{index .Config.Labels "com.docker.compose.service"}}',
+                                *(cid.decode() for cid in ids)).decode().splitlines()
+            removed = sorted(set(names) - {self.service})
+            raise Rejected('ServiceRemovalBlocked' if removed else 'ProjectConflict', removed)
         cid = ids[0].decode('ascii')
         try:
             container = json.loads(self.docker('container', 'inspect', '--format', '{{json .}}', cid))
         except ValueError:
             raise Rejected('InvalidDockerOutput')
         require(isinstance(container, dict) and container.get('Id') == cid, 'InvalidDockerOutput')
+        labels = container.get('Config', {}).get('Labels') or {}
+        old_name = labels.get('com.docker.compose.service')
+        if labels.get('com.docker.compose.project') == self.project and old_name and old_name != self.service:
+            raise Rejected('ServiceRemovalBlocked', [old_name])
         return container
 
     def running(self, container, model, image_id=None):
         require(container is not None, 'ServiceNotRunning')
         labels = container['Config']['Labels']
-        expected = {'project': self.project, 'service': self.service, 'oneoff': 'False',
+        expected = {'project': self.project, 'service': model.get('Service', self.service), 'oneoff': 'False',
                     'project.working_dir': str(self.directory)}
         require(all(labels.get('com.docker.compose.' + key) == value for key, value in expected.items()), 'ProjectConflict')
         require(labels.get('com.docker.compose.project.config_files') in (str(self.active), '-'), 'ProjectConflict')
@@ -409,7 +418,7 @@ class Deployment:
         try:
             model = self.config(self.file_bytes(self.active))
         except Rejected as failure:
-            if str(failure) in (*SUDO_ERRORS, 'DaemonConnectionFailed', 'TimedOut'):
+            if self.request.get('ProjectServices') or str(failure) in (*SUDO_ERRORS, 'DaemonConnectionFailed', 'TimedOut'):
                 raise
             raise Rejected('PreviousComposeUnverified')
         except OSError:
@@ -433,6 +442,12 @@ class Deployment:
             self.sudo_access = 'VERIFIED'
         model = self.config(data, self.request['Image'])
         previous = self.snapshot()
+        if self.request.get('ProjectServices'):
+            self.check_topology(previous, model)
+            self.resolve_images(model, allow_missing=True)
+            require(self.identity() == identity, 'TargetIdentityChanged')
+            primary = next(row for row in model['Services'] if row['Service'] == self.service)
+            return dict(Identity=identity, Model=model, Previous=previous, ImageStatus=primary['ImageStatus'])
         if previous['Type'] == 'Update':
             addresses = {b['Port']: b['HostIP'] for b in previous['Model']['Bindings']}
             require(all(addresses.get(b['Port'], b['HostIP']) == b['HostIP'] for b in model['Bindings']),
@@ -473,9 +488,12 @@ class Deployment:
     def build_image(self):
         approved = self.request['Approved']
         require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
-        image = self.request['Image']
-        require(image == approved['Model']['Image'] and re.fullmatch(IMAGE_REF, image) and '@' not in image,
+        image = self.request.get('BuildImage', self.request['Image'])
+        images = [s['Image'] for s in approved['Model'].get('Services', [approved['Model']])]
+        require(image in images and re.fullmatch(IMAGE_REF, image) and '@' not in image,
                 'ImageReferenceMismatch')
+        if self.request.get('ProjectServices'):
+            require(any(s['Image'] == image for s in self.request['ProjectServices']), 'ImageReferenceMismatch')
         dockerfile = self.request['Dockerfile']
         require(dockerfile != '-' and re.fullmatch(r'[A-Za-z0-9_. -]+(?:/[A-Za-z0-9_. -]+)*', dockerfile) and
                 all(part not in ('.', '..') for part in dockerfile.split('/')), 'UnsafeBuildPath')
@@ -530,7 +548,7 @@ class Deployment:
     def verify_image(self):
         identity = self.request['Approved']['Identity']
         require(self.identity() == identity, 'TargetIdentityChanged')
-        image_id = self.local_image(self.request['Image'])
+        image_id = self.local_image(self.request.get('BuildImage', self.request['Image']))
         digests = self.request['BuildDigests']
         require(isinstance(digests, list) and 1 <= len(digests) <= 2 and image_id in digests, 'BuiltImageMismatch')
         require(self.identity() == identity, 'TargetIdentityChanged')
@@ -592,7 +610,10 @@ class Deployment:
                 if binding['Port'] not in old_ports:
                     self.check_free_port(binding['Port'])
             require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
-            model['ImageId'] = self.local_image(model['Image'])
+            if self.request.get('ProjectServices'):
+                self.resolve_images(model, allow_missing=False)
+            else:
+                model['ImageId'] = self.local_image(model['Image'])
             changed = sorted(key for key in model if model[key] != approved['Model'].get(key))
             if changed:
                 code = 'StagedImageChanged' if changed == ['ImageId'] else 'EffectivePlanChanged'
@@ -604,8 +625,9 @@ class Deployment:
             self.published = True
             # Feed the validated snapshot to privileged Compose so it cannot reopen a deploy-user-owned YAML file.
             source, options = ('-', {'data': data}) if self.sudo_socket else (self.active, {})
-            self.compose(source, 'up', '--detach', '--no-deps', '--no-build', '--pull', 'never', self.service,
-                         seconds=90, code='ComposeUpFailed', **options)
+            args = ('--no-build', '--pull', 'never') if self.request.get('ProjectServices') else (
+                '--no-deps', '--no-build', '--pull', 'never', self.service)
+            self.compose(source, 'up', '--detach', *args, seconds=90, code='ComposeUpFailed', **options)
         return {}
 
     def check_free_port(self, port):
@@ -631,13 +653,32 @@ class Deployment:
             require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
             model = approved['Model']
             require(digest(self.file_bytes(self.active)) == model['FileHash'], 'ActiveContentChanged')
-            runtime = self.running(self.container(), model, model['ImageId'])
+            container = self.container()
+            runtime = self.running(container, model, model['ImageId'])
+            docker_health = self.docker_health(container, self.container)
             health = probe(self.request['HealthPath'], model['Port'])
             version = None
             if health['Status'] == 'PASS' and self.request.get('VersionPath'):
                 version = probe(self.request['VersionPath'], model['Port'], self.request['VersionHash'])
-            require(self.running(self.container(), model, model['ImageId']) == runtime, 'ServiceChangedDuringVerification')
-            return dict(Runtime=runtime, Health=health, Version=version)
+            final = self.container()
+            require(self.running(final, model, model['ImageId']) == runtime, 'ServiceChangedDuringVerification')
+            require(final['State'].get('Health', {}).get('Status', 'healthy') == 'healthy', 'DockerHealthFailed')
+            return dict(Runtime=runtime, DockerHealth=docker_health, Health=health, Version=version)
+
+    def docker_health(self, container, refresh):
+        health = container['State'].get('Health')
+        if health is None:
+            return 'Not configured'
+        cid = container['Id']
+        for _ in range(10):
+            if health.get('Status') != 'starting':
+                break
+            time.sleep(1)
+            container = refresh()
+            require(container and container['Id'] == cid, 'ServiceChangedDuringVerification')
+            health = container['State'].get('Health', {})
+        require(health.get('Status') == 'healthy', 'DockerHealthFailed')
+        return 'healthy'
 
     def observe(self):
         approved = self.request['Approved']
@@ -657,6 +698,20 @@ class Deployment:
                 else:
                     active = 'Other'
             container = self.container()
+            if self.request.get('ProjectServices'):
+                results = []
+                for row in approved['Model']['Services']:
+                    name = row['Service']
+                    current = (container or {}).get(name)
+                    result = dict(Service=name, Image=row['Image'], Container=current and current['Id'],
+                                  ImageId=current and current['Image'])
+                    try:
+                        Deployment.running(self, current, row, row['ImageId'])
+                        result['State'] = 'Intended image and configuration running'
+                    except Rejected as failure:
+                        result['State'] = str(failure)
+                    results.append(result)
+                return dict(ActiveFile=active, Services=results)
             state, actual = ('Absent', None) if container is None else ('Unverified', None)
             if container is not None:
                 for candidate in (approved['Model'], approved['Previous'].get('Model')):
@@ -681,6 +736,150 @@ class Deployment:
                     self.staged.unlink()
                 self.stage.rmdir()
         return {}
+
+
+class ProjectDeployment(Deployment):
+    def config(self, data, image=None):
+        validate_source(data, project=True)
+        effective = json.loads(self.compose('-', 'config', '--format', 'json', data=data, code='InvalidCompose'))
+        requested = {row['Service']: row for row in self.request['ProjectServices']}
+        services = effective['services']
+        if image:
+            require(set(services) == set(requested), 'EffectivePlanChanged')
+        hashes = {}
+        for line in self.compose('-', 'config', '--hash', '*', data=data, code='ConfigHashUnverified').decode().splitlines():
+            name, checksum = line.split()
+            require(re.fullmatch('[0-9a-f]{64}', checksum) and name not in hashes, 'ConfigHashUnverified')
+            hashes[name] = checksum
+        require(set(hashes) == set(services), 'ConfigHashUnverified')
+        rows, bindings = [], []
+        for name, settings in sorted(services.items()):
+            spec = requested[name] if image else {}
+            row = validate_model(effective, self.project, name, spec.get('Image'), spec.get('ProbePort'), True)
+            row.pop('ModelHash')
+            for dep, options in settings.get('depends_on', {}).items():
+                require(dep in services and set(options) <= {'condition', 'required', 'restart'} and
+                        options.get('condition') in ('service_started', 'service_healthy') and
+                        options.get('required') is True and not options.get('restart'), 'UnsupportedComposeModel')
+            row.update(Service=name, ServiceHash=hashes[name],
+                       Dependencies=settings.get('depends_on', {}), ConfigDigest=digest(serialized(settings)))
+            rows.append(row)
+            bindings.extend(row['Bindings'])
+        require(len({b['Port'] for b in bindings}) == len(bindings), 'PortConflict')
+        primary = next((r for r in rows if r['Service'] == self.service), rows[0])
+        return dict(Services=rows, Bindings=bindings, Image=primary['Image'], FileHash=digest(data),
+                    ModelHash=digest(serialized(effective)))
+
+    def container(self):
+        ids = self.docker('container', 'ls', '-aq', '--no-trunc', '--filter',
+                          'label=com.docker.compose.project=' + self.project).split()
+        if not ids:
+            return None
+        require(all(re.fullmatch(rb'[0-9a-f]{64}', cid) for cid in ids), 'InvalidDockerOutput')
+        values = json.loads(self.docker('container', 'inspect', *(cid.decode() for cid in ids)))
+        require({c['Id'].encode() for c in values} == set(ids), 'InvalidDockerOutput')
+        result = {}
+        for container in values:
+            name = container['Config']['Labels']['com.docker.compose.service']
+            require(name not in result, 'ProjectConflict')
+            result[name] = container
+        return result
+
+    def running(self, containers, model, image_id=None):
+        rows = model['Services']
+        mismatch = set(containers or {}) ^ {row['Service'] for row in rows}
+        if mismatch:
+            raise Rejected('ProjectConflict', sorted(mismatch))
+        result = {}
+        for row in rows:
+            name = row['Service']
+            try:
+                result[name] = super().running(containers[name], row, row.get('ImageId'))
+            except Rejected as failure:
+                raise Rejected(str(failure), [name])
+        return result
+
+    def check_topology(self, previous, model):
+        old = previous.get('Model', {}).get('Services', [])
+        removed = {s['Service'] for s in old} - {s['Service'] for s in model['Services']}
+        if removed:
+            raise Rejected('ServiceRemovalBlocked', sorted(removed))
+        owners = {b['Port']: (s['Service'], b['HostIP']) for s in old for b in s['Bindings']}
+        prior = {s['Service']: s for s in old}
+        for row in model['Services']:
+            if row['Service'] in prior and row['Dependencies'] != prior[row['Service']]['Dependencies']:
+                raise Rejected('DependencyChangeBlocked', [row['Service']])
+            for binding in row['Bindings']:
+                owner = (row['Service'], binding['HostIP'])
+                if owners.get(binding['Port'], owner) != owner:
+                    raise Rejected('UpdateAddressChanged', [row['Service']])
+                if binding['Port'] not in owners:
+                    try:
+                        self.check_free_port(binding['Port'])
+                    except Rejected as failure:
+                        raise Rejected(str(failure), [row['Service'], str(binding['Port'])])
+
+    def resolve_images(self, model, allow_missing):
+        cache = {}
+        for row in model['Services']:
+            ref = row['Image']
+            if ref not in cache:
+                try:
+                    cache[ref] = self.local_image(ref)
+                except Rejected as failure:
+                    if not allow_missing or str(failure) != 'ImageUnavailable':
+                        raise Rejected(str(failure), [s['Service'] for s in model['Services'] if s['Image'] == ref])
+                    cache[ref] = None
+            row.update(ImageId=cache[ref], ImageStatus='OK' if cache[ref] else 'ImageUnavailable')
+            if row['Service'] == self.service:
+                model['ImageId'] = cache[ref]
+
+    def verify(self):
+        approved = self.request['Approved']
+        model = approved['Model']
+        checks = {s['Service']: s for s in self.request['ProjectServices']}
+        old = {s['Service']: s for s in approved['Previous'].get('Model', {}).get('Services', [])}
+        results = []
+        with self.lock():
+            require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
+            require(digest(self.file_bytes(self.active)) == model['FileHash'], 'ActiveContentChanged')
+            containers = self.container() or {}
+            require(set(containers) <= set(checks), 'ProjectConflict')
+            for row in model['Services']:
+                name = row['Service']
+                spec = checks[name]
+                result = dict(Service=name, Image=row['Image'], Status='FAIL', LastVerified='Compose applied',
+                              Health=None, Version=None)
+                results.append(result)
+                try:
+                    container = containers.get(name)
+                    runtime = super().running(container, row, row['ImageId'])
+                    result.update(**runtime, LastVerified='Running with intended image')
+                    prior = approved['Previous'].get('Runtime', {}).get(name, {})
+                    if old.get(name, {}).get('ConfigDigest') == row['ConfigDigest'] and prior.get('ImageId') == row['ImageId']:
+                        require(prior == runtime, 'UnchangedContainerReplaced')
+                    result['DockerHealth'] = self.docker_health(container, lambda: (self.container() or {}).get(name))
+                    if row['Bindings']:
+                        result['Health'] = probe(spec['HealthPath'], row['Port'])
+                        require(result['Health']['Status'] == 'PASS', 'HttpHealthFailed')
+                    if spec.get('VersionPath'):
+                        result['Version'] = probe(spec['VersionPath'], row['Port'], spec['VersionHash'])
+                        require(result['Version']['Status'] == 'PASS', 'HttpVersionFailed')
+                    result.update(Status='PASS', LastVerified='Required checks passed')
+                except Rejected as failure:
+                    result['Reason'] = str(failure)
+            final = self.container() or {}
+            require(set(final) <= set(checks), 'ProjectConflict')
+            for row, result in zip(model['Services'], results):
+                if result['Status'] == 'PASS':
+                    try:
+                        item = final.get(row['Service'])
+                        observed = super().running(item, row, row['ImageId'])
+                        require(all(result[k] == v for k, v in observed.items()), 'ServiceChangedDuringVerification')
+                        require(item['State'].get('Health', {}).get('Status', 'healthy') == 'healthy', 'DockerHealthFailed')
+                    except Rejected as failure:
+                        result.update(Status='FAIL', Reason=str(failure))
+        return dict(Services=results)
 
 
 def session_address(token):
@@ -797,6 +996,7 @@ def serve_session(baseline):
                         require(len(header) <= MAX_FILE and header.endswith(b'\n'), 'SudoSessionLost')
                         request = json.loads(header)
                         require(all(request[key] == baseline[key] for key in fixed) and
+                                request.get('ProjectServices') == baseline.get('ProjectServices') and
                                 request['Action'] in actions and (not first or request['Action'] in ('inspect', 'close')),
                                 'SudoSessionLost')
                         if request['Action'] == 'confirm':
@@ -841,7 +1041,7 @@ def main(request):
 
 
 def execute(request, source, prompt_for_sudo=False):
-    deploy = Deployment(request, prompt_for_sudo)
+    deploy = (ProjectDeployment if request.get('ProjectServices') else Deployment)(request, prompt_for_sudo)
     action = request['Action']
     try:
         if action == 'inspect':

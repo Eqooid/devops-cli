@@ -46,6 +46,143 @@ IMAGE_ID = 'sha256:' + 'a' * 64
 
 
 class QuickDeployTests(unittest.TestCase):
+    def test_project_image_lookup_and_topology(self):
+        with patch.object(os, 'geteuid', return_value=1000, create=True):
+            deploy = worker.ProjectDeployment(dict(Directory='/srv/demo', Project='demo', Service='front', Token='fixture'))
+        rows = [dict(Service=name, Image='fixture/shared:v1', Bindings=[], Dependencies={}) for name in ('front', 'back')]
+        model = dict(Services=rows)
+        with patch.object(deploy, 'local_image', side_effect=worker.Rejected('ImageUnavailable')) as lookup:
+            deploy.resolve_images(model, allow_missing=True)
+            lookup.assert_called_once_with('fixture/shared:v1')
+            self.assertTrue(all(row['ImageStatus'] == 'ImageUnavailable' for row in rows))
+        with patch.object(deploy, 'local_image', side_effect=worker.Rejected('DaemonConnectionFailed')):
+            with self.assertRaisesRegex(worker.Rejected, 'DaemonConnectionFailed'):
+                deploy.resolve_images(model, allow_missing=True)
+        with self.assertRaisesRegex(worker.Rejected, 'ServiceRemovalBlocked') as failure:
+            deploy.check_topology({'Model': model}, dict(Services=rows[:1]))
+        self.assertEqual(failure.exception.changed, ['back'])
+        old = copy.deepcopy(model)
+        old['Services'][0]['Bindings'] = [dict(Port=8000, HostIP='127.0.0.1')]
+        rows[1]['Bindings'] = old['Services'][0]['Bindings']
+        with self.assertRaisesRegex(worker.Rejected, 'UpdateAddressChanged'):
+            deploy.check_topology({'Model': old}, model)
+
+    def test_project_verification_keeps_individual_results_and_checks_unchanged_container(self):
+        model = dict(FileHash=worker.digest(SOURCE), Services=[])
+        previous = dict(Model={'Services': []}, Runtime={})
+        checks, containers = [], {}
+        for name in ('front', 'back'):
+            row = dict(Service=name, ConfigDigest=name, Image='fixture/'+name+':v1', ImageId=IMAGE_ID, Bindings=[])
+            model['Services'].append(row)
+            previous['Model']['Services'].append(row.copy())
+            previous['Runtime'][name] = dict(Container=name, ImageId=IMAGE_ID, StartedAt='then')
+            checks.append(dict(Service=name))
+            containers[name] = dict(State={})
+        request = dict(Directory='/srv/demo', Service='front', Token='fixture', Project='demo', ProjectServices=checks,
+                       Approved=dict(Model=model, Previous=previous, Identity={'Uid':1000}))
+        with patch.object(os, 'geteuid', return_value=1000, create=True):
+            deploy = worker.ProjectDeployment(request)
+        def running(_, container, row, image):
+            return previous['Runtime'][row['Service']].copy() | (
+                {'Container':'replaced'} if row['Service'] == 'back' else {})
+        with patch.multiple(deploy, lock=contextlib.nullcontext, container=lambda: containers,
+                            identity=lambda: {'Uid':1000}, file_bytes=lambda _: SOURCE), patch.object(worker.Deployment, 'running', running):
+            front, back = deploy.verify()['Services']
+            self.assertEqual((front['Status'], front['Container'], front['Health']), ('PASS', 'front', None))
+            self.assertEqual((back['Status'], back['Reason']), ('FAIL', 'UnchangedContainerReplaced'))
+
+    def test_project_update_checks_previous_archive_and_every_image_before_one_compose_up(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(os, 'geteuid', return_value=1000, create=True):
+            directory = Path(temp, 'target')
+            old, new = b'previous remote configuration', b'reviewed project'
+            rows = [dict(Service=name, Image='fixture/'+name+':v1') for name in ('front','api')]
+            model = dict(Image=rows[0]['Image'], Services=rows, FileHash=worker.digest(new), Bindings=[])
+            previous = dict(Type='Update', Model=dict(FileHash=worker.digest(old), Bindings=[]))
+            approved = dict(Model=copy.deepcopy(model), Previous=previous, Identity=dict(Uid=1000))
+            deploy = worker.ProjectDeployment(dict(Directory=str(directory), Service='front', Project='demo', Token='fixture',
+                Approved=approved, Image=model['Image'], ProjectServices=rows, BackupId='test'))
+            deploy.env['HOME'] = temp
+            deploy.stage.mkdir(parents=True)
+            deploy.active.write_bytes(old)
+            deploy.staged.write_bytes(new)
+            archived = Path(temp,'.devops-cli-backups/test/archive/files') / deploy.active.relative_to(deploy.active.anchor)
+            archived.parent.mkdir(parents=True)
+            with patch.multiple(deploy, lock=contextlib.nullcontext, identity=lambda: approved['Identity'],
+                                file_bytes=Path.read_bytes, check_previous=lambda **_: None,
+                                config=lambda *_: copy.deepcopy(model)), patch.object(deploy,'compose') as compose:
+                with patch.object(deploy, 'local_image', return_value=IMAGE_ID):
+                    deploy.resolve_images(approved['Model'], False)
+                archived.write_bytes(new)
+                with self.assertRaisesRegex(worker.Rejected,'BackupContentMismatch'):
+                    deploy.apply()
+                archived.write_bytes(old)
+                with patch.object(deploy, 'local_image', side_effect=[IMAGE_ID,'sha256:'+'c'*64]):
+                    with self.assertRaisesRegex(worker.Rejected,'EffectivePlanChanged'):
+                        deploy.apply()
+                self.assertEqual(deploy.active.read_bytes(), old)
+                compose.assert_not_called()
+                with patch.object(deploy, 'local_image', return_value=IMAGE_ID):
+                    deploy.apply()
+                compose.assert_called_once_with(deploy.active,'up','--detach','--no-build','--pull','never',
+                                                seconds=90,code='ComposeUpFailed')
+                self.assertEqual(deploy.active.read_bytes(), new)
+                self.assertEqual(archived.read_bytes(), old)
+
+    @unittest.skipUnless(os.name == 'nt' and os.getenv('DEVOPS_T25_COMPOSE'), 'requires Windows Compose discovery')
+    def test_project_release_hashes_and_runtime_mount_blockers(self):
+        spec = importlib.util.spec_from_file_location('reader', worker_file.with_name('ResolveQuickDeployCompose.py'))
+        reader = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(reader)
+        fixture = Path(__file__).resolve().parents[2] / 'fixtures' / 't25c'
+        releases = []
+        for version in ('v1','v2'):
+            result = reader.resolve(fixture / f'compose-{version}.yaml', 'demo')
+            data = base64.b64decode(result['Runtime'])
+            with patch.object(os, 'geteuid', return_value=1000, create=True):
+                deploy = worker.ProjectDeployment(dict(Directory=str(fixture), Project='demo', Service='web', Token='test',
+                                                        ProjectServices=result['Services']))
+            def compose(source, *args, data, code):
+                return subprocess.run(['docker', 'compose', '-p', 'demo', '-f', source, *args], input=data,
+                                      capture_output=True, check=True, timeout=15).stdout
+            with patch.object(deploy, 'compose', compose):
+                model = deploy.config(data, 'fixture/web:v1')
+            releases.append({row['Service']: row for row in model['Services']})
+        self.assertEqual(releases[0]['web'], releases[1]['web'])
+        self.assertNotEqual(releases[0]['api']['ServiceHash'], releases[1]['api']['ServiceHash'])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'compose.yaml'
+            for mount in ('./server.js:/app/server.js:ro','./assets:/assets:ro'):
+                path.write_text('services:\n  app:\n    image: fixture/app:v1\n    volumes: [' + mount + ']\n')
+                resolved = reader.resolve(path, 'demo')
+                self.assertFalse(resolved['Runtime'])
+                self.assertIn('app.volumes', resolved['Blockers'][0])
+            path.write_text('services: {app: {image: fixture/app:v1, volumes: [data:/data]}}\nvolumes: {data: {}}')
+            with self.assertRaisesRegex(ValueError, 'project.volumes'):
+                reader.resolve(path, 'demo')
+            base = ('services:\n  api:\n    image: fixture/api:v1\n  front:\n'
+                    '    image: fixture/front:v1\n')
+            path.write_text(base + '    profiles: [optional]\n')
+            with self.assertRaisesRegex(ValueError, 'front.profiles'):
+                reader.resolve(path, 'demo')
+            path.write_text(base + '    depends_on: [api]\n')
+            resolved = reader.resolve(path, 'demo')
+            service = json.loads(base64.b64decode(resolved['Runtime']))['services']['front']
+            self.assertEqual(service['depends_on']['api']['condition'], 'service_started')
+            path.write_text(base + '    depends_on: {api: {condition: service_completed_successfully}}\n')
+            self.assertIn('front.depends_on.api', reader.resolve(path, 'demo')['Blockers'][0])
+
+    def test_project_docker_health_wait_is_bounded_and_checks_container_identity(self):
+        with patch.object(os, 'geteuid', return_value=1000, create=True):
+            deploy = worker.ProjectDeployment(dict(Directory='/srv/demo', Project='demo', Service='app', Token='fixture'))
+        starting = dict(Id='same', State={'Health': {'Status':'starting'}})
+        with patch.object(worker.time, 'sleep') as sleep:
+            with self.assertRaisesRegex(worker.Rejected, 'DockerHealthFailed'):
+                deploy.docker_health(starting, lambda: starting)
+            self.assertEqual(sleep.call_count, 10)
+            with self.assertRaisesRegex(worker.Rejected, 'ServiceChangedDuringVerification'):
+                deploy.docker_health(starting, lambda: dict(Id='different'))
+            self.assertEqual(deploy.docker_health(starting, lambda: dict(Id='same', State={'Health':{'Status':'healthy'}})), 'healthy')
+
     def test_archive_preserves_nested_context_and_applies_dockerfile_specific_ignore_rules(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / 'context'

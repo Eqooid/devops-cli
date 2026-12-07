@@ -1,4 +1,4 @@
-"""Resolve one explicitly selected Compose file with the local Compose client."""
+"""Resolve an explicitly selected Compose project with the local Compose client."""
 
 import base64
 import hashlib
@@ -59,9 +59,14 @@ def read_source(data):
         reject_file_reference('project.include', source['include'])
     keys(source, {'services', 'version', 'name'}, 'project')
     services = source['services']
-    if len(services) != 1:
-        raise ValueError('Quick Deploy requires one service. This project declares: ' + ', '.join(map(str, services)))
-    name, settings = next(iter(services.items()))
+    for name, settings in services.items():
+        validate_service_source(name, settings)
+    if len({name.lower() for name in services}) != len(services):
+        raise ValueError('Compose service names must be distinct regardless of case.')
+    return list(services)
+
+
+def validate_service_source(name, settings):
     field = f'services.{name}'
     if not isinstance(name, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}', name):
         raise ValueError('Unsupported Compose service name.')
@@ -70,7 +75,7 @@ def read_source(data):
             if key in settings:
                 reject_file_reference(f'{field}.{key}', settings[key])
     keys(settings, {'build', 'image', 'ports', 'restart', 'pull_policy', 'environment', 'working_dir',
-                    'command', 'entrypoint', 'healthcheck', 'volumes'}, field)
+                    'command', 'entrypoint', 'healthcheck', 'volumes', 'depends_on'}, field)
     if isinstance(settings.get('build'), dict):
         keys(settings['build'], {'context', 'dockerfile', 'args'}, field + '.build')
     for label, values in [('environment', settings.get('environment', {})),
@@ -82,7 +87,6 @@ def read_source(data):
         for key, value in values.items():
             if value is None or re.search('secret|token|passw|passwd|credential|auth|api_?key|private_?key|access_?key|proxy', str(key), re.I):
                 raise ValueError(f'{field}.{label}.{key} requires an explicit non-secret setting.')
-    return name
 
 
 def health_suggestions(check):
@@ -115,7 +119,7 @@ def resolve(path, project, tag=None):
         data = stream.read(65537)
     if not 0 < len(data) <= 65536:
         raise ValueError('Use a Compose file of 1 to 65536 bytes.')
-    name = read_source(data)
+    names = read_source(data)
     docker = shutil.which('docker')
     if not docker:
         raise ValueError('Install the local Docker Compose v2 client for Compose discovery.')
@@ -131,16 +135,42 @@ def resolve(path, project, tag=None):
     missing = re.search(r'(?:The "(\w+)" variable is not set|required variable (\w+) is missing)', diagnostic.replace(r'\"', '"'))
     if missing:
         field = re.search(r'interpolating (services\.[\w.-]+)', diagnostic)
-        raise ValueError(f'{field[1] if field else name}: missing Compose variable {missing[1] or missing[2]}. '
+        raise ValueError(f'{field[1] if field else "project"}: missing Compose variable {missing[1] or missing[2]}. '
                          'Supply a value or a default in the file.')
     if result.returncode:
         # Native diagnostics can include literal environment values or an operator-provided error string.
         if re.search(r"compose.*(?:not a docker command|unknown command)|unknown (?:flag|shorthand flag)", diagnostic, re.I):
             raise ValueError('Local discovery needs Docker Compose v2 with config --no-path-resolution --format json.')
         field = re.search(r'(services\.[\w.-]+)', diagnostic)
-        raise ValueError(f'Compose config rejected {field[1] if field else "service " + name}. Check field types and interpolation.')
+        raise ValueError(f'Compose config rejected {field[1] if field else "the project"}. Check field types, dependencies and interpolation.')
     model = json.loads(result.stdout)
-    service = model['services'][name]
+    if set(model['services']) != set(names):
+        raise ValueError('The effective Compose service selection differs from the input project.')
+    blockers, entries, published = [], [], {}
+    for name in names:
+        service = model['services'][name]
+        entry = resolve_service(path, name, service, tag if len(names) == 1 else None, blockers)
+        entries.append(entry)
+        if not entry['Image'] and len(names) > 1:
+            blockers.append(f'{name}.image needs an explicit release tag or digest for multi-service deployment.')
+        for binding in entry['Ports']:
+            port = str(binding['published'])
+            if port in published:
+                blockers.append(f'{name}.ports reuses published TCP port {port} from {published[port]}.')
+            published[port] = name
+    if len(published) > 20:
+        blockers.append('Quick Deploy supports up to twenty published ports per project.')
+    if len(entries) == 1 and not entries[0]['Ports']:
+        blockers.append(f"{names[0]}.ports needs a fixed published port for HTTP verification.")
+    # Compose config escapes literal dollars for re-reading.
+    runtime = json.dumps({'services': model['services']}, ensure_ascii=True, separators=(',', ':')).encode()
+    if len(runtime) > 65536:
+        raise ValueError('The resolved deployment exceeds the 64 KiB Compose limit.')
+    return dict(**(entries[0] if len(entries) == 1 else {}), Services=entries, Blockers=blockers,
+                SourceHash=hashlib.sha256(data).hexdigest(), Runtime=None if blockers else base64.b64encode(runtime).decode())
+
+
+def resolve_service(path, name, service, tag, blockers):
     service.pop('networks')  # Only the implicit default network was admitted above.
     build = service.pop('build', None)
     settings = {}
@@ -169,26 +199,22 @@ def resolve(path, project, tag=None):
                 port.get('protocol', 'tcp') != 'tcp' or port.get('mode', 'ingress') != 'ingress' or
                 not all(str(port.get(key)).isdigit() and 1 <= int(port[key]) <= 65535 for key in ('published', 'target'))):
             raise ValueError(f'{name}.ports needs fixed published IPv4 TCP bindings.')
-    if not ports or len({p['published'] for p in ports}) != len(ports):
-        raise ValueError(f'{name}.ports needs distinct fixed published ports for HTTP verification.')
     if service.get('pull_policy', 'never') != 'never':
         raise ValueError(f'{name}.pull_policy must allow verified local-image deployment (never).')
-    blockers = []
+    for peer, dependency in service.get('depends_on', {}).items():
+        if (set(dependency) - {'condition', 'required', 'restart'} or
+                dependency.get('condition') not in ('service_started', 'service_healthy') or
+                dependency.get('required') is not True or dependency.get('restart', False)):
+            blockers.append(f'{name}.depends_on.{peer} requires a long-running, required dependency without restart propagation.')
     for ref in service.get('volumes', []):
         blockers.append(f"{name}.volumes requires {ref.get('source', '(anonymous volume)')} at {ref['target']}. "
                         "Quick Deploy cannot stage runtime mounts. Package the required files in the image.")
-    # Compose config already escapes literal dollars for re-reading. Keep that representation intact.
-    runtime = json.dumps({'services': {name: service}}, ensure_ascii=True, separators=(',', ':')).encode()
-    if len(runtime) > 65536:
-        raise ValueError('The resolved deployment exceeds the 64 KiB Compose limit.')
     summary = {key: value for key, value in service.items() if value is not None}
     for key in ('environment', 'command', 'entrypoint', 'healthcheck'):
         if key in summary:
             summary[key] = sorted(summary[key]) if key == 'environment' else '(configured)'
-    return dict(Service=name, Image=service.get('image'), Ports=ports, Build=settings, Blockers=blockers,
-                Summary=summary,
-                Health=health_suggestions(service.get('healthcheck', {})),
-                SourceHash=hashlib.sha256(data).hexdigest(), Runtime=None if blockers else base64.b64encode(runtime).decode())
+    return dict(Service=name, Image=service.get('image'), Ports=ports, Build=settings, Summary=summary,
+                Health=health_suggestions(service.get('healthcheck', {})))
 
 
 def candidates(folder):

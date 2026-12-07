@@ -3,8 +3,8 @@
 From the main menu, open **16 → Deployment Management → 3 → Quick Deploy**
 and choose **Enter Deployment Details** to select a saved Ubuntu SSH alias and
 enter a deployment configuration. Choose **Use Saved Profile** to start from
-previously saved deployment inputs. Use the same target directory, project
-name, and service name for the initial deployment and updates. An update that
+previously saved deployment inputs. Keep the target directory, project
+name and existing service names when selecting the next release. An update that
 reuses the current host port keeps the current published IPv4 address. A
 different port must be free. The selected account needs access to the local Docker
 socket and Docker Compose tooling. Quick Deploy reuses a verified cached image
@@ -58,7 +58,7 @@ used for each run. Automatic override merging and implicit `.env` loading
 are disabled. You can enter an explicit path to a custom file in a subfolder.
 Saving a profile records the resolved filename.
 
-Use a UTF-8 file up to 64 KiB with one service and fixed IPv4 TCP port
+Use a UTF-8 file up to 64 KiB with long-running services and fixed IPv4 TCP port
 mappings. Choose the published port for HTTP verification when the service
 has several. Use `127.0.0.1` for a loopback-only binding or `0.0.0.0` for all IPv4
 interfaces. Supply a repository with an explicit tag other than `latest`, or a
@@ -88,9 +88,31 @@ inferred. Enter the expected response yourself for an optional version probe.
 Use file-local interpolation defaults for required values. Quick Deploy
 identifies unresolved variables and unsupported settings before approval.
 Use a self-contained stateless image without a declared `VOLUME`. Runtime
-mounts, env files, includes, YAML aliases, custom networks, external resources
-and multi-service stacks are outside this workflow. A service that mounts
+mounts, env files, includes, YAML aliases, custom networks and external resources are outside this workflow. A service that mounts
 its application source must package that source in its image for deployment.
+
+## Deploy several services together
+
+Select the project file through either Quick Deploy menu entry. Give every
+service an explicit image tag or digest. Quick Deploy discovers the complete
+project and groups builds by image reference. A service can use an image
+built by another service. Multiple build definitions for the same tag must
+agree on the context, Dockerfile and build arguments. Reused ports must
+belong to the same service and retain the host address. Service removal,
+changes to existing dependencies, Compose profiles, replicas and runtime
+volumes are blocked. Services can use the implicit default network and
+required `depends_on` dependencies with `service_started` or `service_healthy`.
+
+For each service with published ports, select one port and enter its required
+HTTP health path and optional version check. A service without published
+ports receives running-container and image checks. Docker health is checked
+when available. The preview lists each service, previous container, intended
+image and build action. Approve once for the project. A verified archive of
+the active remote Compose file gates updates. After apply, inspect the
+per-service IDs and probe results. If the run reports partial or uncertain
+state, inspect the active configuration, containers and backup before retrying.
+The [two-release acceptance fixture](../T25-QUICK-DEPLOY.md#mount-free-fixture-for-t25c-acceptance)
+changes only the API image.
 
 ## Build an image on Ubuntu
 

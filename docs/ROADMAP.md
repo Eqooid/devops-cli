@@ -19,6 +19,9 @@
 | T25 | [Quick Deploy with Docker Compose](T25-QUICK-DEPLOY.md) | Complete, confirmed by the project owner. |
 | T25a | [Deployment Profiles for Quick Deploy](user/quick-deploy.md#save-and-reuse-deployment-profiles) | Complete, confirmed by the project owner. |
 | T25b | [Automated Image Preparation for Quick Deploy](user/quick-deploy.md#build-an-image-on-ubuntu) | Implemented with regression fixtures. Live v1 to v2 acceptance awaits owner approval. |
+| T25c | [Multi-service Compose deployment](user/quick-deploy.md#deploy-several-services-together) | Implemented. Disposable Ubuntu Docker acceptance pending. |
+| T25d | Runtime volume support | Planned. |
+| T26 | Automatic rollback and recovery | Planned. |
 
 See the [T15b implementation report](T15b-SSH-AGENT-MANAGEMENT.md) and the
 [T16 implementation report](T16-REMOTE-LOG-MANAGEMENT.md).

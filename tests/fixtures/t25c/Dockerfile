@@ -1,0 +1,7 @@
+FROM node:24-alpine
+ARG RELEASE=v1
+ARG SERVICE
+ENV RELEASE=$RELEASE SERVICE=$SERVICE
+WORKDIR /app
+COPY server.js .
+CMD ["node", "server.js"]
