@@ -5,9 +5,9 @@ keys. It uses the installed OpenSSH tools and an existing Ubuntu account.
 
 ## Implemented features
 
-- Deployment Management (main menu **16**) includes Quick Deploy for one stateless
-  HTTP service from a local Compose project folder or file, optional Ubuntu image builds, reusable
-  deployment profiles, the Ubuntu readiness gate, and local plan validation.
+- Deployment Management (main menu **16**) includes Quick Deploy for supported
+  single- and multi-service Compose projects, verification and rollback, optional
+  Ubuntu image builds, reusable deployment profiles, and the Ubuntu readiness gate.
   [Quick Deploy guide](docs/user/quick-deploy.md) · [Deployment Readiness guide](docs/user/deployment-readiness.md)
 - Backup Management (main menu **15**) creates and verifies host-local backups
   of selected files and restores them to an isolated directory.
@@ -67,6 +67,9 @@ Ubuntu needs OpenSSH Server and an account you can already authenticate to.
 SSH Agent is optional; SSH can prompt for a private-key passphrase directly.
 Main menu **7** opens [SSH Agent Management](docs/user/ssh-agent-management.md).
 See [installation](docs/user/installation.md) for server prerequisites.
+Quick Deploy also needs Windows Python 3.11 or later, PyYAML, and Docker Compose
+v2 for local Compose discovery. See the [Quick Deploy guide](docs/user/quick-deploy.md#prepare-the-compose-file)
+for deployment requirements.
 
 ```powershell
 git clone https://github.com/Eqooid/devops-cli.git
@@ -124,14 +127,18 @@ has pre-existing failures. See the [implementation report, exact commands and
 manual checklist](docs/T15b-SSH-AGENT-MANAGEMENT.md) and [roadmap](docs/ROADMAP.md).
 T25 Quick Deploy has fixture coverage. See [T25 verification](docs/T25-QUICK-DEPLOY.md#verification).
 
+From the checkout root, run the same isolated Windows suites as CI. The
+Windows job uses PowerShell 5.1, Pester 3.4.0, and Python 3.12.
+
 ```powershell
-Import-Module Pester -RequiredVersion 3.4.0
-$result = Invoke-Pester -Script ./tests -PassThru
-$result | Select-Object TotalCount, PassedCount, FailedCount, SkippedCount
+Get-Module -ListAvailable Pester | Where-Object Version -eq '3.4.0'
+python --version
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-CIPester.ps1
 ```
 
-The recursive suite includes stale references to deleted SSH scripts and
-functions. See [testing](docs/developer/testing.md) for results and isolated runs.
+See [testing](docs/developer/testing.md#github-actions-ci) for the Ubuntu worker
+and Compose commands, the three legacy Pester files outside the CI suite, and
+the live Docker checks.
 T14 is **COMPLETE — VERIFIED**: the project owner reported successful manual
 verification of remote command execution, system information, and menu integration
 on Windows PowerShell 5.1 with Windows OpenSSH connecting to Ubuntu, including

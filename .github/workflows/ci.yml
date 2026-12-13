@@ -33,60 +33,7 @@ jobs:
           python --version
       - name: Run isolated Pester suites
         run: |
-          Write-Host 'Excluded: live SSH/sudo, VS Code terminal acceptance, and WSL file-transfer opt-in.'
-          Write-Host 'Known baseline failures: Structure.Tests.ps1, SSH.Tests.ps1, RemoteInstall.Tests.ps1.'
-          $suites = @(
-              'tests/Common/Common.Tests.ps1'
-              'tests/SSH/Agent/SSHAgent.Tests.ps1'
-              'tests/SSH/Agent/SSHAuthentication.Integration.Tests.ps1'
-              'tests/SSH/Config/SSHConfig.Integration.Tests.ps1'
-              'tests/SSH/Config/SSHConfig.Tests.ps1'
-              'tests/SSH/InstallPublicKey.Tests.ps1'
-              'tests/SSH/Key/SSHKey.Tests.ps1'
-              'tests/SSH/Remote/DeploymentPreflight.Tests.ps1'
-              'tests/SSH/Remote/DeploymentProfiles.Tests.ps1'
-              'tests/SSH/Remote/QuickDeploy.Tests.ps1'
-              'tests/SSH/Remote/RemoteBackup.Tests.ps1'
-              'tests/SSH/Remote/RemoteDocker.Tests.ps1'
-              'tests/SSH/Remote/RemoteDockerSetup.Tests.ps1'
-              'tests/SSH/Remote/RemoteFileTransfer.Tests.ps1'
-              'tests/SSH/Remote/RemoteLog.Tests.ps1'
-              'tests/SSH/Remote/RemoteNetworkDiagnostics.Tests.ps1'
-              'tests/SSH/Remote/RemoteProcess.Tests.ps1'
-              'tests/SSH/Remote/RemoteServerHealth.Tests.ps1'
-              'tests/SSH/Remote/RemoteServerSecurity.Tests.ps1'
-              'tests/SSH/Remote/RemoteServiceAction.Tests.ps1'
-              'tests/SSH/Setup/SSHQuickSetup.Tests.ps1'
-              'tests/UI/Menu.Tests.ps1'
-          )
-          $runSuite = @'
-          Import-Module Pester -RequiredVersion 3.4.0 -ErrorAction Stop
-          $suite = $env:DEVOPS_CI_PESTER_SUITE
-          if (-not (Test-Path -LiteralPath $suite -PathType Leaf)) {
-              throw ('Required suite file is missing: ' + $suite)
-          }
-          $result = Invoke-Pester -Script $suite -PassThru
-          if (-not $result.PassedCount -or $result.PassedCount -ne $result.TotalCount) {
-              throw ('Required suite must discover and pass all its tests: ' + $suite)
-          }
-          exit 0
-          '@
-          # Isolate Pester 3's mocks and native fixture types in a child process per file.
-          $failed = @()
-          foreach ($suite in $suites) {
-              Write-Host "::group::$suite"
-              $env:DEVOPS_CI_PESTER_SUITE = $suite
-              powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $runSuite
-              $suiteExit = $LASTEXITCODE
-              Write-Host '::endgroup::'
-              if ($suiteExit -ne 0) {
-                  Write-Host "::error file=${suite}::Pester suite failed (exit $suiteExit)"
-                  $failed += $suite
-              }
-          }
-          if ($failed.Count) {
-              throw "Failed Pester suites: $($failed -join ', ')"
-          }
+          .\tests\Invoke-CIPester.ps1
 
   workers:
     name: Ubuntu — Worker and Compose tests

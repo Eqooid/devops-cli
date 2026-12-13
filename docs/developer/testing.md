@@ -7,9 +7,11 @@ and pushes to `main`. Both jobs use GitHub-hosted runners with read-only
 repository access.
 
 - **Windows — PowerShell tests** uses Windows PowerShell 5.1 and the
-  runner's inbox Pester 3.4.0. The step **Run isolated Pester suites** lists
-  the required files and runs `Invoke-Pester -Script $suite -PassThru` in a
-  fresh process for each. A missing file, zero discovered tests, or any
+  runner's inbox Pester 3.4.0. The step **Run isolated Pester suites** calls
+  `tests/Invoke-CIPester.ps1`. Run it from the repository root as shown in the
+  [README](../../README.md#tests-and-project-status). It runs
+  `Invoke-Pester -Script $suite -PassThru` in a fresh process for each required
+  file. A missing file, zero discovered tests, or any
   result other than passed fails the job. The list includes menu
   navigation, pagination, and selectable rollback. Python 3.12 supports
   the fixture tests that invoke a worker locally.
@@ -20,7 +22,9 @@ repository access.
   test in the Quick Deploy suite. The job requires that test to pass.
   **Validate checked-in Compose fixtures** runs
   `docker compose -f "$fixture" config --quiet` for each of the three
-  T25c YAML files. These parser checks need only the Compose client.
+  T25c YAML files. These parser checks need only the Compose client. Git
+  checks out the Bash fixtures and workers with LF endings, including on
+  Windows checkouts used from WSL.
 
 The Windows job excludes three files with documented baseline failures.
 `tests/Common/Structure.Tests.ps1` expects help for the removed

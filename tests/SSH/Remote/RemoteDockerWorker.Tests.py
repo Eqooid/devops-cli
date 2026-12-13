@@ -20,6 +20,8 @@ class DockerWorkerTests(unittest.TestCase):
     def setUp(self):
         self.which = patch.object(worker.shutil, "which", return_value="/usr/bin/docker").start()
         self.run = patch.object(worker.subprocess, "run").start()
+        # Model socket presence explicitly in the tests that exercise the sudo retry.
+        patch.object(worker, "socket_identity", return_value=None).start()
         self.addCleanup(patch.stopall)
         self.cli = self.output("Docker version 27.5.1")
         self.compose = self.output("Docker Compose version v2.35.1")
