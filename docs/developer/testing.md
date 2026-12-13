@@ -1,5 +1,60 @@
 # Testing
 
+## GitHub Actions CI
+
+[CI](../../.github/workflows/ci.yml) runs on pull requests targeting `main`
+and pushes to `main`. Both jobs use GitHub-hosted runners with read-only
+repository access.
+
+- **Windows — PowerShell tests** uses Windows PowerShell 5.1 and the
+  runner's inbox Pester 3.4.0. The step **Run isolated Pester suites** lists
+  the required files and runs `Invoke-Pester -Script $suite -PassThru` in a
+  fresh process for each. A missing file, zero discovered tests, or any
+  result other than passed fails the job. The list includes menu
+  navigation, pagination, and selectable rollback. Python 3.12 supports
+  the fixture tests that invoke a worker locally.
+- **Ubuntu — Worker and Compose tests** uses Python 3.12, PyYAML 6.0.3,
+  and the runner's Docker Compose v2. The exact Python and Bash commands
+  are in **Run Python worker suites** and **Run Bash worker fixtures**.
+  `DEVOPS_T25_COMPOSE=1` enables the local interpolation and service-hash
+  test in the Quick Deploy suite. The job requires that test to pass.
+  **Validate checked-in Compose fixtures** runs
+  `docker compose -f "$fixture" config --quiet` for each of the three
+  T25c YAML files. These parser checks need only the Compose client.
+
+The Windows job excludes three files with documented baseline failures.
+`tests/Common/Structure.Tests.ps1` expects help for the removed
+`Test-SSHClient` function. `tests/SSH/SSH.Tests.ps1` and
+`tests/SSH/RemoteInstall.Tests.ps1` still import deleted scripts.
+
+### Manual and opt-in checks
+
+- Use the VS Code terminal and the documented `ubuntu-dev` profile or
+  another disposable SSH target for real SSH login, key passphrase and
+  agent/UAC prompts, and attached `ssh -tt`/sudo service and deployment
+  acceptance. Run the live menu deployment, verification, and rollback
+  scenarios against an authorized disposable target. See the [T25 sudo
+  checks](../T25-QUICK-DEPLOY.md#interactive-docker-sudo-retry) and the
+  T26/T26a scenarios below.
+- Run the live T25d and T26a fixtures separately on a disposable local
+  Docker daemon with their documented image and opt-in variables. The
+  Windows-only Compose discovery, WSL file-transfer, and native Docker
+  fixtures also remain separate local opt-ins.
+
+### Verify a failing and passing Actions run
+
+1. After pushing the implementation, create a temporary branch from its
+   commit and open a draft PR targeting `main`. Check that **Windows —
+   PowerShell tests** and **Ubuntu — Worker and Compose tests** pass.
+2. On the temporary branch, change one expectation in
+   `tests/UI/Menu.Tests.ps1` to a wrong value and set `services: []` in
+   `tests/fixtures/t25c/compose-v2-unhealthy.yaml`. Commit and push those
+   changes. In the draft PR, look for the failed Pester suite and the
+   failed Compose validation in their named steps.
+3. Revert that commit on the temporary branch and push the revert. Verify
+   both jobs pass again. Close the draft PR and delete the temporary
+   branch without merging it.
+
 ## T26a selectable deployment rollback
 
 Run the five PowerShell suites and both Ubuntu shell fixtures listed under

@@ -1,0 +1,153 @@
+name: CI
+
+'on':
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  powershell:
+    name: Windows — PowerShell tests
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Select Pester 3.4.0 and print versions
+        run: |
+          Import-Module Pester -RequiredVersion 3.4.0 -ErrorAction Stop
+          Write-Host "Windows PowerShell $($PSVersionTable.PSVersion)"
+          Write-Host "Pester $((Get-Module Pester).Version)"
+          python --version
+      - name: Run isolated Pester suites
+        run: |
+          Write-Host 'Excluded: live SSH/sudo, VS Code terminal acceptance, and WSL file-transfer opt-in.'
+          Write-Host 'Known baseline failures: Structure.Tests.ps1, SSH.Tests.ps1, RemoteInstall.Tests.ps1.'
+          $suites = @(
+              'tests/Common/Common.Tests.ps1'
+              'tests/SSH/Agent/SSHAgent.Tests.ps1'
+              'tests/SSH/Agent/SSHAuthentication.Integration.Tests.ps1'
+              'tests/SSH/Config/SSHConfig.Integration.Tests.ps1'
+              'tests/SSH/Config/SSHConfig.Tests.ps1'
+              'tests/SSH/InstallPublicKey.Tests.ps1'
+              'tests/SSH/Key/SSHKey.Tests.ps1'
+              'tests/SSH/Remote/DeploymentPreflight.Tests.ps1'
+              'tests/SSH/Remote/DeploymentProfiles.Tests.ps1'
+              'tests/SSH/Remote/QuickDeploy.Tests.ps1'
+              'tests/SSH/Remote/RemoteBackup.Tests.ps1'
+              'tests/SSH/Remote/RemoteDocker.Tests.ps1'
+              'tests/SSH/Remote/RemoteDockerSetup.Tests.ps1'
+              'tests/SSH/Remote/RemoteFileTransfer.Tests.ps1'
+              'tests/SSH/Remote/RemoteLog.Tests.ps1'
+              'tests/SSH/Remote/RemoteNetworkDiagnostics.Tests.ps1'
+              'tests/SSH/Remote/RemoteProcess.Tests.ps1'
+              'tests/SSH/Remote/RemoteServerHealth.Tests.ps1'
+              'tests/SSH/Remote/RemoteServerSecurity.Tests.ps1'
+              'tests/SSH/Remote/RemoteServiceAction.Tests.ps1'
+              'tests/SSH/Setup/SSHQuickSetup.Tests.ps1'
+              'tests/UI/Menu.Tests.ps1'
+          )
+          $runSuite = @'
+          Import-Module Pester -RequiredVersion 3.4.0 -ErrorAction Stop
+          $suite = $env:DEVOPS_CI_PESTER_SUITE
+          if (-not (Test-Path -LiteralPath $suite -PathType Leaf)) {
+              throw ('Required suite file is missing: ' + $suite)
+          }
+          $result = Invoke-Pester -Script $suite -PassThru
+          if (-not $result.PassedCount -or $result.PassedCount -ne $result.TotalCount) {
+              throw ('Required suite must discover and pass all its tests: ' + $suite)
+          }
+          exit 0
+          '@
+          # Isolate Pester 3's mocks and native fixture types in a child process per file.
+          $failed = @()
+          foreach ($suite in $suites) {
+              Write-Host "::group::$suite"
+              $env:DEVOPS_CI_PESTER_SUITE = $suite
+              powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $runSuite
+              $suiteExit = $LASTEXITCODE
+              Write-Host '::endgroup::'
+              if ($suiteExit -ne 0) {
+                  Write-Host "::error file=${suite}::Pester suite failed (exit $suiteExit)"
+                  $failed += $suite
+              }
+          }
+          if ($failed.Count) {
+              throw "Failed Pester suites: $($failed -join ', ')"
+          }
+
+  workers:
+    name: Ubuntu — Worker and Compose tests
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Install PyYAML and print versions
+        run: |
+          python3 --version
+          python3 -m pip install PyYAML==6.0.3
+          docker compose version
+      - name: Run Python worker suites
+        run: |
+          echo 'Excluded: live Docker deployment and rollback, Windows-only fixtures, and native Docker opt-in.'
+          run_worker() {
+            local suite="$1" worker="$2" required_test="${3:-}"
+            local log="$RUNNER_TEMP/$suite.log"
+            echo "Running $suite"
+            python3 -B "tests/SSH/Remote/$suite.Tests.py" "src/SSH/Remote/$worker.py" -v 2>&1 | tee "$log"
+            # unittest can succeed when every selected test was skipped.
+            if ! awk '
+              /^Ran [0-9]+ tests? in / { ran = $2 }
+              /^OK \(skipped=/ { sub(/^OK \(skipped=/, ""); skipped = $0 + 0 }
+              END { exit !(ran > skipped) }
+            ' "$log"; then
+              echo "::error::No tests passed in $suite"
+              return 1
+            fi
+            if [[ -n "$required_test" ]] && ! grep -Eq "^$required_test .* \.\.\. ok$" "$log"; then
+              echo "::error::Required test coverage missing in $suite ($required_test)"
+              return 1
+            fi
+          }
+          DEVOPS_T25_COMPOSE=1 run_worker QuickDeployWorker Deployment/RemoteQuickDeploy test_installed_compose_interpolation_and_runtime_file_hash
+          run_worker RemoteDockerWorker Docker/RemoteDocker
+          run_worker RemoteDockerSetupWorker Docker/RemoteDockerSetup
+          run_worker RemoteFileTransferWorker FileTransfer/RemoteFileTransfer
+          run_worker RemoteNetworkDiagnosticsWorker NetworkDiagnostics/RemoteNetworkDiagnostics
+          run_worker RemoteProcessWorker Processes/RemoteProcess
+          run_worker RemoteServerHealthWorker ServerHealth/RemoteServerHealth
+          run_worker RemoteServerSecurityWorker ServerSecurity/RemoteServerSecurity
+      - name: Run Bash worker fixtures
+        run: |
+          echo 'Running RemoteBackupWorker'
+          bash tests/SSH/Remote/RemoteBackupWorker.Tests.sh src/SSH/Remote/Backup/RemoteBackup.sh
+          echo 'Running DeploymentPreflightWorker'
+          bash tests/SSH/Remote/DeploymentPreflightWorker.Tests.sh src/SSH/Remote/Deployment/RemoteDeploymentPreflight.sh
+      - name: Validate checked-in Compose fixtures
+        run: |
+          for release in v1 v2 v2-unhealthy; do
+            fixture="tests/fixtures/t25c/compose-$release.yaml"
+            echo "Validating $fixture"
+            docker compose -f "$fixture" config --quiet
+          done

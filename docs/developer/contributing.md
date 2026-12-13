@@ -54,8 +54,8 @@ dated rather than presenting old counts as current verification.
 Before submitting, inspect `git status --short` and the diff, including untracked
 files relevant to your change. Do not stage someone else's existing changes.
 Check syntax, links and code examples, and scan for secrets/private key material.
-Follow repository-owner submission practices; no PR template or CI workflow is
-present in this checkout.
+Follow repository-owner submission practices and review the
+[CI checks](testing.md#github-actions-ci) on the pull request.
 
 A useful change description states the concrete before/after behavior, affected
 files, tests actually run, and remaining limitations. For network changes, live
