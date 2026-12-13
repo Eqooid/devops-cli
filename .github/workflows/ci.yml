@@ -25,12 +25,15 @@ jobs:
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: '3.12'
+      - name: Install PyYAML
+        run: python -m pip install PyYAML==6.0.3
       - name: Select Pester 3.4.0 and print versions
         run: |
           Import-Module Pester -RequiredVersion 3.4.0 -ErrorAction Stop
           Write-Host "Windows PowerShell $($PSVersionTable.PSVersion)"
           Write-Host "Pester $((Get-Module Pester).Version)"
           python --version
+          docker compose version
       - name: Run isolated Pester suites
         run: |
           .\tests\Invoke-CIPester.ps1

@@ -1684,7 +1684,11 @@ Describe 'Local Compose project discovery' {
         $script:entries = [Collections.Generic.List[string]]::new()
         Mock Write-Host { $script:entries.Add([string]$Object) }
         Mock Read-Host {
-            if ($Prompt -like 'Select the Compose file number*') { '2' } else { '"' + $script:folder + '"' }
+            switch -Wildcard ($Prompt) {
+                'Local Compose project folder or file*' { '"' + $script:folder + '"' }
+                'Select the Compose file number*' { '2' }
+                default { throw "Unexpected Compose discovery prompt: $Prompt" }
+            }
         }
         Select-QuickDeploySource | Should Be (Join-Path $script:folder 'compose-v2.yaml')
         $script:entries.Count | Should Be 3
@@ -1826,7 +1830,12 @@ services:
         [IO.File]::WriteAllText((Join-Path $script:folder 'server demo.js'), 'node fixture')
         $assets = [IO.Directory]::CreateDirectory((Join-Path $script:folder 'demo assets'))
         [IO.File]::WriteAllText((Join-Path $assets.FullName 'nested file.txt'), 'assets fixture')
-        Mock Read-Host { $script:folder }
+        Mock Read-Host {
+            if ($Prompt -notlike 'Local Compose project folder or file*') {
+                throw "Unexpected Compose discovery prompt: $Prompt"
+            }
+            $script:folder
+        }
         Select-QuickDeploySource | Should Be $file
         $model = Get-QuickDeployLocalModel @($file, 'node-example')
         $model.Storage | Should Be $true

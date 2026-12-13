@@ -128,11 +128,14 @@ manual checklist](docs/T15b-SSH-AGENT-MANAGEMENT.md) and [roadmap](docs/ROADMAP.
 T25 Quick Deploy has fixture coverage. See [T25 verification](docs/T25-QUICK-DEPLOY.md#verification).
 
 From the checkout root, run the same isolated Windows suites as CI. The
-Windows job uses PowerShell 5.1, Pester 3.4.0, and Python 3.12.
+Windows job uses PowerShell 5.1, Pester 3.4.0, Python 3.12 with PyYAML 6.0.3,
+and Docker Compose v2.
 
 ```powershell
 Get-Module -ListAvailable Pester | Where-Object Version -eq '3.4.0'
 python --version
+python -m pip install PyYAML==6.0.3
+docker compose version
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-CIPester.ps1
 ```
 

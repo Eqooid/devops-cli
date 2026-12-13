@@ -13,8 +13,9 @@ repository access.
   `Invoke-Pester -Script $suite -PassThru` in a fresh process for each required
   file. A missing file, zero discovered tests, or any
   result other than passed fails the job. The list includes menu
-  navigation, pagination, and selectable rollback. Python 3.12 supports
-  the fixture tests that invoke a worker locally.
+  navigation, pagination, and selectable rollback. The Quick Deploy fixtures
+  use Python 3.12 with PyYAML 6.0.3 and the runner's Docker Compose v2 client
+  for local discovery.
 - **Ubuntu — Worker and Compose tests** uses Python 3.12, PyYAML 6.0.3,
   and the runner's Docker Compose v2. The exact Python and Bash commands
   are in **Run Python worker suites** and **Run Bash worker fixtures**.
