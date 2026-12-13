@@ -5,6 +5,7 @@ import copy
 import importlib.util
 import io
 import json
+import lzma
 import os
 from pathlib import Path
 import select
@@ -46,6 +47,441 @@ IMAGE_ID = 'sha256:' + 'a' * 64
 
 
 class QuickDeployTests(unittest.TestCase):
+    def test_finished_redeploy_with_an_unchanged_file_identifies_the_actual_image(self):
+        deploy = worker.Deployment(dict(Directory='/srv/demo', Project='demo', Service='web',
+                                        Token='a' * 32, Recovery=True))
+        identity = dict(Uid=deploy.uid, Daemon='fixture')
+        image = 'fixture/demo:shared'
+        older, newer = IMAGE_ID, 'sha256:' + 'b' * 64
+        model = dict(FileHash=worker.digest(SOURCE), Image=image)
+        old = dict(Type='Update', Model=model, Runtime=dict(ImageId=older), Release=dict(ReleaseId='c' * 32))
+        approved = dict(Identity=identity, Previous=old, Model=dict(model, ImageId=newer))
+        pending = dict(Token='d' * 32, Approved=approved, Pins={}, Inputs=dict(BackupId='e' * 32))
+
+        with patch.object(deploy, 'identity', return_value=identity), \
+                patch.object(worker.Deployment, 'verified_archive', return_value=(None, SOURCE)), \
+                patch.object(worker.Deployment, 'verify_archive_manifest'), \
+                patch.object(deploy, 'running', side_effect=lambda current, *_args, **_kw: dict(ImageId=current)):
+            for actual, expected in ((older, old['Release']['ReleaseId']), (newer, pending['Token'])):
+                with self.subTest(actual=actual):
+                    state = dict(Model=model)
+                    deploy.inspect_finished_state(pending, SOURCE, state, actual)
+                    self.assertEqual(state['ActiveReleaseId'], expected)
+                    self.assertEqual(state['Runtime']['ImageId'], actual)
+            with self.assertRaisesRegex(worker.Rejected, 'RunningImageMismatch'):
+                deploy.inspect_finished_state(pending, SOURCE, dict(Model=model), 'sha256:' + 'f' * 64)
+
+    def test_final_docker_health_failure_does_not_imply_runtime_drift(self):
+        deploy = worker.Deployment(dict(Directory='/srv/demo', Project='demo', Service='web', Token='test'))
+        runtime = dict(Container='id', StartedAt='now', ImageId=IMAGE_ID)
+        before = {'web': {'Id': 'id', 'State': {'Health': {'Status': 'healthy'}}}}
+        after = {'web': {'Id': 'id', 'State': {'Health': {'Status': 'unhealthy'}}}}
+        with patch.object(deploy, 'containers_by_service', side_effect=[before, after]), \
+                patch.object(worker.Deployment, 'running', return_value=runtime):
+            with self.assertRaisesRegex(worker.Rejected, 'DockerHealthFailed'):
+                deploy.verify_release({}, dict(Runtime=runtime), {'web': {'DockerHealthRequired': True}})
+
+    def test_apply_rejects_an_update_without_rollback_before_touching_the_project(self):
+        deploy = worker.Deployment(dict(Directory='/srv/demo', Project='demo', Service='web', Token='test', Recovery=True,
+            Approved=dict(Previous=dict(Type='Update'), Rollback=dict(Status='MANUAL REQUIRED'))))
+        with patch.object(deploy, 'check_previous') as inspect:
+            with self.assertRaisesRegex(worker.Rejected, 'RollbackNotReady'):
+                deploy.apply()
+            inspect.assert_not_called()
+        self.assertFalse(deploy.published)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux deployment locks and metadata')
+    def test_known_good_reference_unlocks_only_after_matching_storage_and_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = uuid.uuid4().hex
+            request = dict(Directory=directory, Project='demo', Service='web', Image='fixture/demo:v1',
+                           Token=token, ProjectServices=[dict(Service='web')])
+            deploy = worker.ProjectDeployment(request)
+            deploy.pending.write_text(token)
+            identity = dict(Uid=deploy.uid, Daemon='fixture')
+            current = dict(Type='Update', Model=dict(ModelHash='expected', FileHash='active'),
+                           Runtime={'web': dict(ImageId=IMAGE_ID)})
+            model = dict(ModelHash='expected', Services=[dict(Service='web', ImageId=IMAGE_ID)], BindPlan={})
+            def storage(_previous, candidate, action='Reuse'):
+                candidate['BindPlan'] = {'server.js': {'Action': action}}
+
+            with patch.object(deploy, 'snapshot', return_value=current), patch.object(deploy, 'identity', return_value=identity), \
+                    patch.object(deploy, 'config', return_value=model), patch.object(deploy, 'resolve_images'), \
+                    patch.object(deploy, 'plan_storage', side_effect=lambda old, candidate: storage(old, candidate, 'Replace')) as plan, \
+                    patch.object(deploy, 'verify_release', return_value={'web': {'DockerHealth': 'Not configured'}}), \
+                    patch.object(deploy, 'record_release') as record:
+                with self.assertRaisesRegex(worker.Rejected, 'RecoveryReferenceMismatch'):
+                    deploy.verify_pending_release(SOURCE, identity)
+                plan.side_effect = storage
+                deploy.active.write_bytes(SOURCE)
+                review = deploy.verify_pending_release(SOURCE, identity)['PendingReview']
+                self.assertTrue(deploy.pending.exists())
+                request['PendingReview'] = 'stale'
+                with self.assertRaisesRegex(worker.Rejected, 'PendingReviewChanged'):
+                    deploy.verify_pending_release(SOURCE, identity)
+                record.assert_not_called()
+                request['PendingReview'] = review
+                deploy.verify_pending_release(SOURCE, identity)
+                record.assert_called_once()
+                self.assertFalse(deploy.pending.exists())
+                self.assertEqual(deploy.active.read_bytes(), SOURCE)
+                request.pop('PendingReview')
+                self.assertFalse(deploy.verify_pending_release(SOURCE, identity)['HadPendingMarker'])
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux deployment locks and metadata')
+    def test_pending_recovery_requires_a_matching_review_and_verified_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = uuid.uuid4().hex
+            request = dict(Action='pending_inspect', Directory=directory, Project='demo', Service='web', Token=token)
+            deploy = worker.Deployment(request)
+            deploy.pending.write_text(token)
+            deploy.active.write_bytes(SOURCE)
+            deploy.stage.mkdir(mode=0o700)
+            identity = dict(Uid=deploy.uid, Daemon='fixture')
+            approved = dict(Identity=identity, Previous=dict(Type='First'), Model=dict(FileHash=worker.digest(SOURCE)))
+            journal = dict(Token=token, Tracked=True, Approved=approved, Inputs=dict(Service='web'), Pins={})
+            (deploy.stage / 'pending.json').write_bytes(worker.serialized(journal))
+            receipt = deploy.stage / 'compose-operation'
+            receipt.write_bytes(b'unknown')
+            with patch.object(worker.Deployment, 'inspect_access', return_value=identity), \
+                    patch.object(worker.Deployment, 'identity', return_value=identity), \
+                    patch.object(worker.ProjectDeployment, 'container', return_value={}), \
+                    patch.object(worker.Deployment, 'verify', return_value={'Health': {'Status': 'FAIL'}}) as verify, \
+                    patch.object(worker.Deployment, 'save_verified') as save:
+                with self.assertRaisesRegex(worker.Rejected, 'OperationCompletionUnknown'):
+                    deploy.pending_operation()
+                receipt.write_bytes(b'not-started')
+                self.assertEqual(deploy.pending_operation()['Disposition'], 'MANUAL REQUIRED')
+                self.assertTrue(deploy.pending.exists())
+                receipt.write_bytes(b'finished')
+                verify.return_value = {'Health': {'Status': 'PASS'}}
+                reviewed = deploy.pending_operation()
+                self.assertEqual(reviewed['Disposition'], 'UNLOCK')
+                self.assertTrue(deploy.pending.exists())
+                request.update(Action='pending_apply', Review='incorrect')
+                with self.assertRaisesRegex(worker.Rejected, 'PendingReviewChanged'):
+                    deploy.pending_operation()
+                save.assert_not_called()
+                self.assertTrue(deploy.pending.exists())
+                request['Review'] = reviewed['Review']
+                self.assertEqual(deploy.pending_operation()['Disposition'], 'VERIFIED')
+                self.assertFalse(deploy.pending.exists())
+                save.assert_called_once()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux deployment locks and metadata')
+    def test_pending_recovery_restores_only_after_a_fresh_approved_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token = uuid.uuid4().hex
+            request = dict(Action='pending_inspect', Directory=directory, Project='demo', Service='web', Token=token)
+            deploy = worker.Deployment(request)
+            deploy.pending.write_text(token)
+            deploy.active.write_bytes(SOURCE)
+            deploy.stage.mkdir(mode=0o700)
+            identity = dict(Uid=deploy.uid, Daemon='fixture')
+            approved = dict(Identity=identity, Previous=dict(Type='Update', Model=dict(FileHash='old'), Runtime=dict(ImageId=IMAGE_ID)),
+                            Model=dict(FileHash=worker.digest(SOURCE)), Rollback=dict(Status='READY'))
+            journal = dict(Token=token, Tracked=True, Approved=approved, Inputs=dict(Service='web'), Pins={})
+            (deploy.stage / 'pending.json').write_bytes(worker.serialized(journal))
+            (deploy.stage / 'compose-operation').write_bytes(b'finished')
+            with patch.object(worker.Deployment, 'inspect_access', return_value=identity), \
+                    patch.object(worker.Deployment, 'identity', return_value=identity), \
+                    patch.object(worker.ProjectDeployment, 'container', return_value={}), \
+                    patch.object(worker.Deployment, 'verify', return_value={'Health': {'Status': 'FAIL'}}), \
+                    patch.object(worker.Deployment, 'affected_services', return_value=['web']), \
+                    patch.object(worker.Deployment, 'recovery_inputs') as inspect, \
+                    patch.object(worker.Deployment, 'recover', side_effect=worker.Rejected('HttpHealthFailed')) as restore:
+                reviewed = deploy.pending_operation()
+                self.assertEqual(reviewed['Disposition'], 'RESTORE')
+                self.assertEqual(reviewed['RestoreImages'], {'web': IMAGE_ID})
+                restore.assert_not_called()
+                request.update(Action='pending_apply', Review=reviewed['Review'])
+                with self.assertRaisesRegex(worker.Rejected, 'HttpHealthFailed'):
+                    deploy.pending_operation()
+                self.assertTrue(deploy.pending.exists())
+                restore.assert_called_once()
+                self.assertEqual(inspect.call_count, 2)
+                (deploy.stage / 'recovery-attempt').touch()
+                request['Action'] = 'pending_inspect'
+                self.assertEqual(deploy.pending_operation()['Disposition'], 'MANUAL REQUIRED')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux deployment locks and metadata')
+    def test_legacy_pending_marker_requires_trusted_previous_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token, backup_id = uuid.uuid4().hex, uuid.uuid4().hex
+            request = dict(Action='pending_inspect', Directory=directory, Project='demo', Service='web', Token=token)
+            deploy = worker.Deployment(request)
+            deploy.pending.write_text(token)
+            deploy.active.write_bytes(SOURCE)
+            identity = dict(Uid=deploy.uid, Daemon='fixture')
+            checksum = worker.digest(SOURCE)
+            record = dict(Identity=identity, Directory=directory, Project='demo', FileHash=checksum,
+                          Images={'web': IMAGE_ID}, Pins={}, Checks={'web': {'HealthPath': '/health', 'Port': 8080}})
+            previous = dict(Model=dict(FileHash=checksum), Runtime=dict(ImageId=IMAGE_ID), Release=record)
+            deploy.env['HOME'] = directory
+            root = Path(directory) / '.devops-cli-backups'
+            root.mkdir(mode=0o700)
+
+            def write_backup(identifier):
+                evidence = dict(Identity=identity, Directory=directory, Project='demo', BackupId=identifier, Previous=previous)
+                backup = root / identifier
+                backup.mkdir(mode=0o700)
+                (backup / 'recovery.json').write_bytes(worker.serialized(evidence))
+
+            with patch.object(worker.Deployment, 'inspect_access', return_value=identity), \
+                    patch.object(worker.Deployment, 'identity', return_value=identity), \
+                    patch.object(worker.Deployment, 'snapshot', side_effect=worker.Rejected('PreviousChecksUnavailable')), \
+                    patch.object(worker.Deployment, 'container', return_value=None), \
+                    patch.object(worker.ProjectDeployment, 'container', return_value={}), \
+                    patch.object(worker.Deployment, 'verified_archive', return_value=(Path(directory), SOURCE)), \
+                    patch.object(worker.Deployment, 'verify_release') as verify:
+                result = deploy.pending_operation()
+                self.assertEqual((result['Disposition'], result['Reason']), ('MANUAL REQUIRED', 'RecoveryEvidenceUnavailable'))
+                verify.assert_not_called()
+                write_backup(backup_id)
+                result = deploy.pending_operation()
+                self.assertEqual((result['Disposition'], result['Reason'], result['BackupId']),
+                                 ('MANUAL REQUIRED', 'OperationCompletionUnknown', backup_id), result)
+                second_id = uuid.uuid4().hex
+                write_backup(second_id)
+                result = deploy.pending_operation()
+                self.assertEqual(result['Reason'], 'PendingBackupAmbiguous', result)
+                self.assertEqual(set(result['CandidateBackupIds']), {backup_id, second_id})
+                request['BackupId'] = backup_id
+                result = deploy.pending_operation()
+                self.assertEqual(result['Reason'], 'OperationCompletionUnknown', result)
+                self.assertTrue(deploy.pending.exists())
+                self.assertEqual(verify.call_count, 2)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux Unix socket credentials')
+    def test_terminal_bootstrap_receives_the_worker_over_the_authenticated_relay(self):
+        baseline = dict(Session=uuid.uuid4().hex, Token=uuid.uuid4().hex, Directory='/srv/demo',
+                        Project='demo', Service='api', Image='fixture/api:v1', Recovery=True)
+        command = worker_file.parent.parent / 'Invoke-QuickDeploy.ps1'
+        launcher = command.read_text(encoding='utf-8').split("$bootstrap = @'\n", 1)[1].split("\n'@", 1)[0]
+        docker = worker_file.parent.parent / 'Docker' / 'RemoteDocker.py'
+        payload = base64.b64encode(gzip.compress(worker.serialized(baseline))).decode()
+        envelope = 'x' + base64.b64encode(lzma.compress(docker.read_bytes() + b'\0' + worker_file.read_bytes())).decode()
+        with subprocess.Popen([sys.executable, '-I', '-c', launcher, payload], stderr=subprocess.PIPE) as terminal:
+            try:
+                with patch.object(sys, 'argv', ['fixture', envelope]):
+                    reply = worker.session_client(dict(baseline, Action='close', StartingSession=True))
+                status = terminal.wait(timeout=5)
+                diagnostic = terminal.stderr.read().decode()
+                self.assertEqual(status, 0, diagnostic)
+                self.assertEqual(reply, {'Status': 'OK', 'Published': False}, diagnostic)
+            finally:
+                if terminal.poll() is None:
+                    terminal.kill()
+
+    def test_transaction_recovers_once_after_health_failure_and_preserves_update_result(self):
+        deploy = worker.Deployment(dict(Directory='/srv/demo', Service='api', Token='fixture', Project='demo',
+            Approved=dict(Previous=dict(Type='Update'), Model={}, Rollback=dict(Status='READY'))))
+        deploy.published = True
+        with patch.object(deploy, 'lock', contextlib.nullcontext), patch.object(deploy, 'affected_services', return_value=['api']), \
+                patch.object(deploy, 'apply'), patch.object(deploy, 'verify', return_value={'Health': {'Status': 'FAIL'}}), \
+                patch.object(deploy, 'recover', return_value=[{'Service': 'api', 'ImageId': IMAGE_ID}]) as recover:
+            result = deploy.transaction()
+        self.assertEqual((result['FailureStage'], result['Failure'], result['FailureServices']),
+                         ('Health', 'HttpHealthFailed', ['api']))
+        self.assertEqual(result['Rollback']['Status'], 'VERIFIED')
+        recover.assert_called_once()
+
+    def test_unverified_recovery_preserves_the_first_failure_and_observes(self):
+        deploy = worker.Deployment(dict(Directory='/srv/demo', Service='api', Token='fixture', Project='demo',
+            Approved=dict(Previous=dict(Type='Update'), Model={}, Rollback=dict(Status='READY'))))
+        deploy.published = True
+
+        def fail_recovery(*_args):
+            deploy.recovery_started = True
+            raise worker.Rejected('HttpVersionFailed', ['api'])
+
+        with patch.object(deploy, 'lock', contextlib.nullcontext), patch.object(deploy, 'affected_services', return_value=['api']), \
+                patch.object(deploy, 'apply', side_effect=worker.Rejected('ComposeUpFailed')), \
+                patch.object(deploy, 'recover', side_effect=fail_recovery) as recover, \
+                patch.object(deploy, 'observe', return_value={'StoragePending': True}):
+            result = deploy.transaction()
+        self.assertEqual(result['Failure'], 'ComposeUpFailed')
+        self.assertEqual((result['Rollback']['Status'], result['Rollback']['Reason']), ('FAILED', 'HttpVersionFailed'))
+        self.assertTrue(result['Observation']['StoragePending'])
+        recover.assert_called_once()
+
+    def test_transaction_skips_invalid_backup_and_inspects_after_unconfirmed_apply(self):
+        for failure, published, expected in [('BackupContentMismatch', False, 'SKIPPED'),
+                                             ('ComposeUnconfirmed', True, 'MANUAL REQUIRED')]:
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                deploy = worker.Deployment(dict(Directory=directory, Service='api', Token='fixture', Project='demo',
+                    Approved=dict(Previous=dict(Type='Update'), Model={}, Rollback=dict(Status='READY'))))
+                deploy.published = published
+                with patch.object(deploy, 'lock', contextlib.nullcontext), patch.object(deploy, 'affected_services', return_value=['api']), \
+                        patch.object(deploy, 'apply', side_effect=worker.Rejected(failure)), patch.object(deploy, 'recover') as recover, \
+                        patch.object(deploy, 'observe', return_value={'ActiveFile': 'Approved'}) as inspect:
+                    result = deploy.transaction()
+                self.assertEqual(result['Rollback']['Status'], expected)
+                recover.assert_not_called()
+                self.assertEqual(inspect.call_count, int(published))
+                self.assertEqual(result.get('Observation'), {'ActiveFile': 'Approved'} if published else None)
+
+    def test_rollback_readiness_checks_previous_image_id_and_writable_volume_policy(self):
+        deploy = worker.Deployment(dict(Directory='/srv/demo', Service='api', Token='fixture', Project='demo'))
+        identity = {'Uid': 1, 'Daemon': 'fixture'}
+        prior = dict(Type='Update', Model=dict(ServiceHash='prior'), Runtime=dict(ImageId=IMAGE_ID),
+                     Release=dict(Identity=identity, Images={'api': IMAGE_ID}))
+        candidate = dict(ServiceHash='incoming', ImageId='sha256:' + 'b' * 64)
+        with patch.object(deploy, 'local_image', side_effect=worker.Rejected('ImageUnavailable')) as lookup:
+            plan = deploy.rollback_plan(identity, prior, candidate)
+        lookup.assert_called_once_with(IMAGE_ID, set())
+        self.assertEqual((plan['Status'], plan['Blocker'], plan['BlockedServices']),
+                         ('MANUAL REQUIRED', 'PreviousImageUnavailable', ['api']))
+        prior['Model']['Mounts'] = [dict(Type='volume', ReadOnly=False)]
+        self.assertEqual(deploy.rollback_plan(identity, prior, candidate)['Blocker'], 'PersistentDataCompatibilityUnverified')
+
+    def test_finished_unhealthy_or_unverified_release_can_accept_a_fix(self):
+        identity = dict(Uid=1, Daemon='fixture')
+        with patch.object(os, 'geteuid', return_value=1, create=True):
+            deploy = worker.Deployment(dict(Directory='/srv/demo', Service='web', Project='demo', Token='test'))
+        old = dict(Type='Update', Model=dict(ServiceHash='old'), Runtime=dict(ImageId=IMAGE_ID))
+        candidate = dict(ServiceHash='new', ImageId='sha256:' + 'b' * 64)
+        for field, reason in [('NeedsFix', 'PreviousReleaseUnhealthy'), ('Pending', 'PreviousReleaseUnverified')]:
+            with self.subTest(field=field), patch.object(deploy, 'check_recovery_images') as images:
+                self.assertEqual(deploy.rollback_plan(identity, dict(old, **{field: True}), candidate),
+                                 dict(Status='FIX ONLY', Blocker=reason, Services=['web']))
+                images.assert_not_called()
+
+    def test_history_discovery_does_not_require_ownership_of_the_placeholder_directory(self):
+        request = dict(Action='history_projects', Directory='/', Service='web', Project='discovery', Token='fixture')
+        identity = dict(Uid=1000, Daemon='fixture')
+        checks = [dict(Status='OK')] * 3
+        with patch.object(os, 'geteuid', return_value=identity['Uid'], create=True), \
+                patch.object(worker.Deployment, 'directory_checks') as directory, \
+                patch.object(worker.docker_diagnostics, 'check_docker', return_value=checks), \
+                patch.object(worker.Deployment, 'identity', return_value=identity), \
+                patch.object(worker.Deployment, 'managed_projects', return_value=dict(Projects=[])) as projects:
+            result = worker.execute(request, io.BytesIO())
+            self.assertEqual(result['Status'], 'OK')
+            directory.assert_not_called()
+            projects.assert_called_once_with(identity)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux file ownership and project locks')
+    def test_saved_history_reopens_by_id_and_checks_archive_and_exact_images(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, HOME=directory):
+            request = dict(Directory=directory, Service='web', Project='demo', Token=uuid.uuid4().hex, Recovery=True)
+            deploy = worker.Deployment(request)
+            deploy.active.write_bytes(SOURCE)
+            identity = dict(Uid=deploy.uid, Daemon='fixture')
+            model = dict(FileHash=worker.digest(SOURCE), Image='demo:v1', Bindings=[])
+            record = dict(Project='demo', Directory=directory, FileHash=model['FileHash'], Identity=identity,
+                          Images={'web': IMAGE_ID}, Checks={'web': {'HealthPath': '/health'}}, Pins={},
+                          Compatibility='initial')
+            ids = [uuid.uuid4().hex, uuid.uuid4().hex]
+            mask = os.umask(0o077)
+            try:
+                for release_id in ids:
+                    deploy.save_history(dict(Model=model), dict(record, ReleaseId=release_id), SOURCE)
+            finally:
+                os.umask(mask)
+            reopened = worker.Deployment(dict(request, Token=uuid.uuid4().hex))
+            entries = reopened.history_entries()
+            self.assertEqual([entry['ReleaseId'] for entry in entries], ids[::-1])
+            self.assertEqual(entries[0]['Label'], entries[1]['Label'])
+            current = dict(Model=model, Runtime=dict(ImageId=IMAGE_ID))
+            with patch.object(reopened, 'config', side_effect=lambda data: dict(model)), \
+                    patch.object(reopened, 'check_container_names'), \
+                    patch.object(reopened, 'local_image', return_value=IMAGE_ID) as image:
+                reopened.history_candidate(entries[1], current, identity)
+                image.assert_called_once_with(IMAGE_ID, set())
+                with self.assertRaisesRegex(worker.Rejected, 'PersistentDataCompatibilityUnverified'):
+                    reopened.history_candidate(entries[1], dict(current, Compatibility='migration'), identity)
+                image.side_effect = worker.Rejected('ImageUnavailable')
+                with self.assertRaisesRegex(worker.Rejected, 'PreviousImageUnavailable'):
+                    reopened.history_candidate(entries[1], current, identity)
+                payload = Path(directory) / '.devops-cli-backups' / entries[1]['BackupId'] / 'archive'
+                (payload / 'manifest.tsv').write_bytes(b'bad')
+                with self.assertRaisesRegex(worker.Rejected, 'BackupContentMismatch'):
+                    reopened.history_candidate(entries[1], current, identity)
+                self.assertEqual(reopened.active.read_bytes(), SOURCE)
+
+    def test_recovery_state_comparison_ignores_docker_mount_order(self):
+        container = dict(Id='container', Image=IMAGE_ID, Config=dict(Image='fixture/api:v1', Labels={}),
+                         State=dict(Status='running', StartedAt='before'), Mounts=[{'Destination': '/a'}, {'Destination': '/b'}])
+        before = worker.Deployment.recovery_runtime({'api': container})
+        container['Mounts'].reverse()
+        self.assertEqual(worker.Deployment.recovery_runtime({'api': container}), before)
+        container['State']['StartedAt'] = 'after'
+        self.assertNotEqual(worker.Deployment.recovery_runtime({'api': container}), before)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires a real project lock and private archive')
+    def test_rollback_supersedes_a_pending_marker_without_a_completion_receipt(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, HOME=directory):
+            target = Path(directory) / 'project'
+            target.mkdir(mode=0o700)
+            request = dict(Action='history_inspect', Directory=str(target), Service='web', Project='demo',
+                           Token=uuid.uuid4().hex, Recovery=True)
+            deploy = worker.Deployment(request)
+            identity = dict(Uid=deploy.uid, Daemon='fixture')
+            newer = SOURCE.replace(b'v1', b'v2')
+            older_id = uuid.uuid4().hex
+            newer_id = uuid.uuid4().hex
+            previous_token = uuid.uuid4().hex
+            old_model = dict(FileHash=worker.digest(SOURCE), Image='demo:v1', Bindings=[], ServiceHash='old')
+            new_model = dict(FileHash=worker.digest(newer), Image='demo:v2', Bindings=[], ServiceHash='new')
+            checks = {'web': {'HealthPath': '/health'}}
+            record = dict(Project='demo', Directory=str(target), FileHash=old_model['FileHash'], Identity=identity,
+                          Images={'web': IMAGE_ID}, Checks=checks, Pins={}, Compatibility='initial', ReleaseId=older_id)
+            deploy.active.write_bytes(SOURCE)
+            deploy.save_history(dict(Model=old_model), record, SOURCE)
+            deploy.record_release(new_model, identity, checks, {'web': 'sha256:' + 'b' * 64}, {}, newer_id, 'initial')
+            deploy.active.write_bytes(newer)
+            # The new file was published, but the old container is still the only project container.
+            deploy.pending.write_text(previous_token)
+            labels = {f'com.docker.compose.{key}': value for key, value in dict(
+                project='demo', service='web', oneoff='False').items()}
+            labels.update({'com.docker.compose.project.working_dir': str(target),
+                           'com.docker.compose.project.config_files': str(deploy.active),
+                           'com.docker.compose.config-hash': 'old'})
+            container = dict(Id='old-container', Image=IMAGE_ID, Config=dict(Image='demo:v1', Labels=labels),
+                             State=dict(Status='running', StartedAt='before'), Mounts=[],
+                             NetworkSettings=dict(Ports={}, Networks={'demo_default': {}}))
+
+            def verify_restore(instance, previous, model, actual_identity, names, data, rows, containers):
+                self.assertEqual((data, names, actual_identity), (SOURCE, ['web'], identity))
+                journal = json.loads((instance.stage / 'pending.json').read_bytes())
+                self.assertEqual(journal['SupersedesPending'], previous_token)
+                self.assertEqual(instance.pending.read_text(), request['Token'])
+                archive = Path(directory) / '.devops-cli-backups' / request['Token'] / 'archive/files'
+                self.assertEqual((archive / instance.active.relative_to('/')).read_bytes(), newer)
+                instance.active.write_bytes(data)
+                instance.pending.unlink()
+                return [dict(Service='web', ImageId=previous['Release']['Images']['web'])]
+
+            with patch.object(worker.Deployment, 'identity', return_value=identity), \
+                    patch.object(worker.Deployment, 'config', side_effect=lambda data: dict(old_model if data == SOURCE else new_model)), \
+                    patch.object(worker.Deployment, 'container', return_value=container), \
+                    patch.object(worker.Deployment, 'local_image', return_value=IMAGE_ID), \
+                    patch.object(worker.Deployment, 'pinned_config', side_effect=lambda data, model, pins: (data, model)), \
+                    patch.object(worker.Deployment, 'docker', side_effect=[b'', b'demo_default\n', b'demo_default\n',
+                        b'{"com.docker.compose.project":"demo","com.docker.compose.network":"default"}'] * 4), \
+                    patch.object(worker.Deployment, 'check_container_names'), \
+                    patch.object(worker.Deployment, 'restore_release', autospec=True, side_effect=verify_restore) as restore:
+                with self.assertRaisesRegex(worker.Rejected, 'OperationCompletionUnknown'):
+                    deploy.finished_operation()
+                with deploy.lock():
+                    blocked = worker.Deployment(request)
+                    with self.assertRaisesRegex(worker.Rejected, 'DeploymentBusy'):
+                        blocked.historical_operation(identity)
+                history = deploy.historical_operation(identity)
+                self.assertTrue(history['PreviousCompletionUnconfirmed'])
+                self.assertFalse(history['CanVerify'])
+                self.assertTrue(history['Releases'][0]['Available'])
+                request['ReleaseId'] = older_id
+                plan = deploy.historical_operation(identity)
+                self.assertEqual(plan['CurrentImages'], {'web': IMAGE_ID})
+                self.assertEqual(deploy.pending.read_text(), previous_token)
+                restore.assert_not_called()
+                request.update(Action='history_apply', Review=plan['Review'])
+                result = deploy.historical_operation(identity)
+                self.assertEqual(result['Runtime'][0]['ImageId'], IMAGE_ID)
+                self.assertFalse(deploy.pending.exists())
+
     def test_pull_pins_the_registry_digest_and_rejects_a_retargeted_tag(self):
         image = 'fixture/demo:v1'
         registry_digest = 'sha256:' + 'b' * 64
@@ -385,7 +821,7 @@ class QuickDeployTests(unittest.TestCase):
             previous_mask = os.umask(0o077)
             self.addCleanup(os.umask, previous_mask)
             with patch.dict(os.environ, HOME=directory):
-                def release(project, services, volumes=None, health=None, expected=None):
+                def release(project, services, volumes=None, health=None, expected=None, rollback=False, manual=False):
                     target = home / (project + ' target')
                     candidate = project_dir / 'release.yaml'
                     candidate.write_text(json.dumps(dict(services=services, **({'volumes': volumes} if volumes else {}))))
@@ -397,7 +833,8 @@ class QuickDeployTests(unittest.TestCase):
                         specs[0].update(HealthPath='/health', ProbePort=health, VersionPath='/version',
                                         VersionHash=worker.digest(expected))
                     request = dict(Directory=str(target), Project=project, Service=specs[0]['Service'], Image=specs[0]['Image'],
-                                   Token=uuid.uuid4().hex, ProjectServices=specs, BindInputs=model['BindInputs'], Length=len(data))
+                                   Token=uuid.uuid4().hex, ProjectServices=specs, BindInputs=model['BindInputs'], Length=len(data),
+                                   Recovery=True, ManualRecovery=manual)
 
                     def run(action):
                         request['Action'] = action
@@ -406,7 +843,7 @@ class QuickDeployTests(unittest.TestCase):
                         return result
 
                     checked = run('inspect')
-                    request['Approved'] = {key: checked[key] for key in ('Identity', 'Previous', 'Model')}
+                    request['Approved'] = {key: checked[key] for key in ('Identity', 'Previous', 'Model', 'Rollback')}
                     archive = None
                     if checked['Previous']['Type'] == 'Update':
                         request['BackupId'] = uuid.uuid4().hex
@@ -424,13 +861,20 @@ class QuickDeployTests(unittest.TestCase):
                     if model['BindInputs']:
                         packed = str(stage / 'binds.tar')
                         self.assertEqual(reader['bind_inputs'](candidate, model['BindInputs'], packed), model['BindInputs'])
-                    run('apply')
-                    verified = run('verify')
+                    applied = run('apply')
+                    if rollback:
+                        self.assertEqual(checked['Rollback']['Status'], 'READY', checked['Rollback'])
+                        self.assertEqual(applied.get('Failure'), 'HttpHealthFailed', applied)
+                        self.assertEqual(applied['Rollback']['Status'], 'VERIFIED', applied)
+                        run('cleanup')
+                        return applied['Rollback']['Runtime'], archive, target
+                    verified = applied['Verification']
                     self.assertEqual({row['Status'] for row in verified['Services']}, {'PASS'}, verified)
                     run('cleanup')
                     return {row['Service']: row['Container'] for row in verified['Services']}, archive, data, verified.get('Storage', [])
 
                 bind_project, volume_project = 't25d-bind-' + stamp, 't25d-volume-' + stamp
+                recovery_project = 't26-restore-' + stamp
                 db_project = 'quick-deploy-db-' + stamp
                 try:
                     with socket.socket() as listener:
@@ -466,6 +910,34 @@ class QuickDeployTests(unittest.TestCase):
                     c, _, _, _ = release(bind_project, bind_services, health=port, expected=b'v2-new')
                     self.assertEqual(b, c)
 
+                    server.write_bytes(first_bytes)
+                    message.write_text('recovery baseline')
+                    with socket.socket() as listener:
+                        listener.bind(('127.0.0.1', 0))
+                        port = listener.getsockname()[1]
+                    bind_services['web']['ports'] = [f'127.0.0.1:{port}:3000']
+                    bind_services['web']['volumes'].append('empty:/t25d-empty:ro')
+                    first, _, previous_compose, _ = release(recovery_project, bind_services, {'empty': {}}, health=port, expected=b'v1')
+                    named = recovery_project + '_empty'
+                    identity = subprocess.check_output([*docker, 'volume', 'inspect', named])
+                    previous_image = subprocess.check_output([*docker, 'inspect', '-f', '{{.Image}}', first['web']]).decode().strip()
+                    server.write_bytes(first_bytes.replace(b"response.end('ok')", b"response.writeHead(503).end('unhealthy')"))
+                    message.write_text('failed update')
+                    bind_services['web']['image'] = image_v2
+                    recovered, archive, target = release(recovery_project, bind_services, {'empty': {}}, health=port,
+                                                         expected=b'v2', rollback=True)
+                    runtime = {row['Service']: row for row in recovered}
+                    self.assertEqual(runtime['peer']['Container'], first['peer'])
+                    self.assertEqual(runtime['web']['ImageId'], previous_image)
+                    self.assertEqual((target / 'compose.yaml').read_bytes(), previous_compose)
+                    self.assertEqual((target / 'server.js').read_bytes(), first_bytes)
+                    self.assertEqual((target / 'demo assets/message.txt').read_text(), 'recovery baseline')
+                    self.assertTrue((target / 'demo assets/empty').is_dir())
+                    self.assertEqual(subprocess.check_output([*docker, 'volume', 'inspect', named]), identity)
+                    self.assertEqual(subprocess.check_output([*docker, 'exec', runtime['web']['Container'], 'ls', '-A', '/t25d-empty']), b'')
+                    self.assertEqual(worker.probe('/version', port, worker.digest(b'v1'))['Status'], 'PASS')
+                    self.assertTrue((archive / 'recovery.json').is_file())
+
                     volume_services = {'app': dict(image=image, command=['sleep', '300'],
                                                    volumes=['data:/data', 'empty:/t25d-empty:ro']),
                                        'peer': dict(image=image, command=['sleep', '300'])}
@@ -481,7 +953,7 @@ class QuickDeployTests(unittest.TestCase):
                     self.assertTrue(all(not mount.get('volume', {}).get('nocopy') for mount in first_mounts))
                     subprocess.check_call([*docker, 'exec', a['app'], 'sh', '-c', 'printf T25d-persisted >/data/fixture'])
                     volume_services['app']['image'] = image_v2
-                    b, archive, _, verified = release(volume_project, volume_services, volumes)
+                    b, archive, _, verified = release(volume_project, volume_services, volumes, manual=True)
                     self.assertNotEqual(a['app'], b['app'])
                     self.assertEqual(a['peer'], b['peer'])
                     self.assertEqual(subprocess.check_output([*docker, 'volume', 'inspect', *names]), identity)
@@ -508,7 +980,7 @@ class QuickDeployTests(unittest.TestCase):
                                          healthcheck=dict(test=['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres'],
                                                           interval='1s', timeout='2s', retries=20))
                         app['api'].update(image=image_v2, depends_on={'db': {'condition': 'service_healthy'}})
-                        after_add, _, _, storage = release(db_project, app, {'data': {}})
+                        after_add, _, _, storage = release(db_project, app, {'data': {}}, manual=True)
                         self.assertEqual(after_add['peer'], before_db['peer'])
                         self.assertNotEqual(after_add['api'], before_db['api'])
                         self.assertEqual(storage[0]['Action'], 'Verified')
@@ -520,7 +992,7 @@ class QuickDeployTests(unittest.TestCase):
                         volume_name = db_project + '_data'
                         db_identity = subprocess.check_output([*docker, 'volume', 'inspect', volume_name])
                         app['api']['image'] = image
-                        after_update, _, _, storage = release(db_project, app, {'data': {}})
+                        after_update, _, _, storage = release(db_project, app, {'data': {}}, manual=True)
                         self.assertEqual(after_update['peer'], before_db['peer'])
                         self.assertNotEqual(after_update['api'], after_add['api'])
                         query[len(docker) + 1] = after_update['db']
@@ -528,13 +1000,226 @@ class QuickDeployTests(unittest.TestCase):
                         self.assertEqual(subprocess.check_output([*docker, 'volume', 'inspect', volume_name]), db_identity)
                         self.assertEqual(storage[0]['Action'], 'Reused and verified')
                 finally:
-                    for project in (bind_project, volume_project, db_project):
+                    for project in (bind_project, volume_project, recovery_project, db_project):
                         filter_arg = 'label=com.docker.compose.project=' + project
                         for resource in ('container', 'network'):
                             ids = subprocess.check_output([*docker, resource, 'ls', '-q', '--filter', filter_arg]).decode().split()
                             if ids:
                                 flags = ['-f'] if resource == 'container' else []
                                 subprocess.check_call([*docker, resource, 'rm', *flags, *ids], stdout=subprocess.DEVNULL)
+
+    @unittest.skipUnless(sys.platform == 'linux' and os.getenv('DEVOPS_T26A_IMAGES'), 'requires three fixture images on disposable Ubuntu Docker')
+    def test_live_selectable_rollback_and_interrupted_fix(self):
+        import runpy
+        import signal
+        import socket
+        import time
+
+        reader = runpy.run_path(str(worker_file.with_name('ResolveQuickDeployCompose.py')))
+        backup = (worker_file.parent.parent / 'Backup' / 'RemoteBackup.sh').read_text(encoding='utf-8')
+        demo = (Path(__file__).resolve().parents[2] / 'fixtures' / 't25c' / 'server.js').read_bytes()
+        demo = demo.replace(b"process.env.FAIL_HEALTH === '1'",
+                            b"process.env.FAIL_HEALTH === '1' || require('node:fs').existsSync('/tmp/t26a-unhealthy')")
+        demo += b"\nprocess.on('SIGTERM', () => process.exit(0));"
+        docker = ['docker', '--host', 'unix:///var/run/docker.sock']
+        images = os.environ['DEVOPS_T26A_IMAGES'].split(',')
+        image_ids = [subprocess.check_output([*docker, 'image', 'inspect', '-f', '{{.Id}}', image]).decode().strip()
+                     for image in images]
+        self.assertEqual(len(set(image_ids)), 3)
+        project = 't26a-' + uuid.uuid4().hex[:12]
+        with tempfile.TemporaryDirectory(prefix='t26a-live-', dir=Path.home()) as directory, \
+                patch.dict(os.environ, HOME=directory):
+            root = Path(directory)
+            target = root / 'active'
+            active = target / 'compose.yaml'
+            candidate = root / 'candidate.yaml'
+            server = root / 'server.js'
+            volume = project + '_data'
+            with socket.socket() as listener:
+                listener.bind(('127.0.0.1', 0))
+                port = listener.getsockname()[1]
+            mask = os.umask(0o077)
+            self.addCleanup(os.umask, mask)
+
+            def run(request, action, data=b'', expected='OK'):
+                result = worker.execute(dict(request, Action=action), io.BytesIO(data))
+                self.assertEqual(result['Status'], expected, (action, result))
+                return result
+
+            def stage(index, unhealthy=False):
+                version = f'v{index + 1}'
+                server.write_bytes(demo + b'\n// ' + (b'v1' if unhealthy else version.encode()))
+                settings = dict(image=images[index], working_dir='/app', command=['node', 'server.js'],
+                                environment=dict(SERVICE='web', RELEASE=version, FAIL_HEALTH='1' if unhealthy else '0'),
+                                ports=[f'127.0.0.1:{port}:3000'],
+                                volumes=['./server.js:/app/server.js:ro', 'data:/history-data:ro'])
+                candidate.write_text(json.dumps(dict(services={'web': settings}, volumes={'data': {}})))
+                model = reader['resolve'](candidate, project)
+                data = base64.b64decode(model['Runtime'])
+                spec = dict(Service='web', Image=images[index], HealthPath='/health', ProbePort=port,
+                            VersionPath='/version', VersionHash=worker.digest(f'web-{version}'.encode()))
+                request = dict(Directory=str(target), Project=project, Service='web', Image=images[index],
+                               Token=uuid.uuid4().hex, ProjectServices=[spec], BindInputs=model['BindInputs'],
+                               Length=len(data), Recovery=True)
+                checked = run(request, 'inspect', data)
+                request['Approved'] = {key: checked[key] for key in ('Identity', 'Previous', 'Model', 'Rollback')}
+                if checked['Previous']['Type'] == 'Update':
+                    backup_id = request['BackupId'] = uuid.uuid4().hex
+                    for action, paths in [('Create', [str(active)]), ('Verify', [])]:
+                        output = subprocess.check_output(['bash', '-c', backup, 't23b', action, backup_id, '', '', *paths])
+                        self.assertIn(b'DEVOPS_BACKUP RESULT U3VjY2Vzcw==', output)
+                    if any(item['Action'] == 'Replace' for item in checked['Model']['BindPlan'].values()):
+                        run(request, 'backup_binds')
+                run(request, 'prepare')
+                staging = target / ('.devops-quick-' + request['Token'])
+                (staging / 'compose.yaml').write_bytes(data)
+                reader['bind_inputs'](candidate, model['BindInputs'], str(staging / 'binds.tar'))
+                return request, data, staging
+
+            def deploy(index, expected_policy=None):
+                request, _, _ = stage(index)
+                if expected_policy:
+                    self.assertEqual(request['Approved']['Rollback']['Status'], expected_policy)
+                result = run(request, 'apply')
+                verified = (result.get('Verification') or {}).get('Services', [])
+                self.assertEqual([(row['Status'], row.get('ImageId')) for row in verified], [('PASS', image_ids[index])], result)
+                run(request, 'cleanup')
+                return request
+
+            def history_request():
+                return dict(Directory=str(target), Project=project, Service='web', Token=uuid.uuid4().hex, Recovery=True)
+
+            def rollback(request, release_id):
+                request['ReleaseId'] = release_id
+                preview = run(request, 'history_inspect')
+                request['Review'] = preview['Review']
+                restored = run(request, 'history_apply')
+                self.assertEqual(restored['Runtime'][0]['ImageId'], image_ids[0])
+                self.assertEqual(worker.probe('/version', port, worker.digest(b'web-v1'))['Status'], 'PASS')
+                self.assertEqual(worker.probe('/health', port)['Status'], 'PASS')
+                self.assertEqual((target / 'server.js').read_bytes(), demo + b'\n// v1')
+                output = subprocess.check_output(['bash', '-c', backup, 't23b', 'Verify', restored['BackupId'], '', ''])
+                self.assertIn(b'DEVOPS_BACKUP RESULT U3VjY2Vzcw==', output)
+
+            try:
+                first = deploy(0)
+                volume_id = subprocess.check_output([*docker, 'volume', 'inspect', volume])
+                deploy(1)
+                third = deploy(2)
+                request = history_request()
+                listed = run(request, 'history_inspect')['Releases']
+                self.assertEqual([row['ReleaseId'] for row in listed][::2], [third['Token'], first['Token']])
+                self.assertTrue(listed[0]['Active'])
+                self.assertTrue(listed[-1]['Available'])
+                requested = dict(request, ReleaseId=first['Token'])
+                before = active.read_bytes()
+                plan = run(requested, 'history_inspect')
+                self.assertEqual(active.read_bytes(), before)
+                manifest = (root / '.devops-cli-backups' / plan['SelectedBackupId'] / 'archive/manifest.tsv')
+                original_manifest = manifest.read_bytes()
+                manifest.write_bytes(b'bad')
+                run(dict(requested, Review=plan['Review']), 'history_apply', expected='BackupContentMismatch')
+                self.assertEqual(active.read_bytes(), before)
+                manifest.write_bytes(original_manifest)
+                saved_image = root / 'v1-image.tar'
+                subprocess.check_call([*docker, 'image', 'save', '-o', str(saved_image), images[0]])
+                try:
+                    subprocess.check_call([*docker, 'image', 'rm', image_ids[0]], stdout=subprocess.DEVNULL)
+                    missing = subprocess.run([*docker, 'image', 'inspect', image_ids[0]], capture_output=True)
+                    self.assertNotEqual(missing.returncode, 0)
+                    unavailable = run(history_request(), 'history_inspect')['Releases'][-1]
+                    self.assertEqual(unavailable['Reason'], 'PreviousImageUnavailable')
+                    run(dict(requested, Review=plan['Review']), 'history_apply', expected='PreviousImageUnavailable')
+                finally:
+                    subprocess.check_call([*docker, 'image', 'load', '-i', str(saved_image)], stdout=subprocess.DEVNULL)
+                self.assertEqual(active.read_bytes(), before)
+                rollback(history_request(), first['Token'])
+                self.assertEqual(run(history_request(), 'history_inspect')['CurrentReleaseId'], first['Token'])
+                deploy(2, 'READY')
+                rollback(history_request(), first['Token'])
+
+                interrupted, data, staging = stage(1, unhealthy=True)
+                gate = root / 'allow-compose'
+                started = root / 'compose-started'
+                child_result = root / 'interrupted-result.json'
+                original_docker = worker.Deployment.docker
+
+                def pause_compose(deployment, *args, **options):
+                    if options.get('code') == 'ComposeUpFailed':
+                        started.touch()
+                        for _ in range(900):
+                            if gate.exists():
+                                break
+                            time.sleep(0.05)
+                    return original_docker(deployment, *args, **options)
+
+                with patch.object(worker.Deployment, 'docker', pause_compose):
+                    pid = os.fork()
+                    if pid == 0:
+                        try:
+                            result = worker.execute(dict(interrupted, Action='apply'), io.BytesIO())
+                            child_result.write_bytes(worker.serialized(result))
+                        finally:
+                            os._exit(0)
+                    try:
+                        receipt = staging / 'compose-operation'
+                        for _ in range(600):
+                            if started.exists() or child_result.exists():
+                                break
+                            time.sleep(0.1)
+                        self.assertTrue(started.exists(), child_result.read_text() if child_result.exists() else
+                                        'Compose did not reach the interruption gate')
+                        self.assertEqual(receipt.read_bytes(), b'unknown')
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                        pid = None
+                        run(interrupted, 'inspect', data, expected='DeploymentBusy')
+                        run(history_request(), 'history_inspect', expected='DeploymentBusy')
+                    finally:
+                        if pid:
+                            os.kill(pid, signal.SIGKILL)
+                            os.waitpid(pid, 0)
+                        gate.touch()
+                for _ in range(600):
+                    if receipt.read_bytes() == b'finished':
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(receipt.read_bytes(), b'finished')
+                self.assertEqual(worker.probe('/health', port)['Status'], 'FAIL')
+                self.assertTrue(run(history_request(), 'history_inspect')['Pending'])
+                inspection = run(interrupted, 'inspect', data)
+                self.assertEqual(inspection['Rollback']['Status'], 'FIX ONLY')
+                receipt.unlink()
+                incomplete = run(history_request(), 'history_inspect')
+                self.assertTrue(incomplete['PreviousCompletionUnconfirmed'])
+                self.assertTrue(next(row for row in incomplete['Releases'] if row['ReleaseId'] == first['Token'])['Available'])
+                rollback(history_request(), first['Token'])
+                deploy(2, 'READY')
+                cid = subprocess.check_output([*docker, 'container', 'ls', '-q', '--filter',
+                                               'label=com.docker.compose.project=' + project]).decode().strip()
+                subprocess.check_call([*docker, 'exec', cid, 'touch', '/tmp/t26a-unhealthy'])
+                deploy(1, 'FIX ONLY')
+
+                verified_later, _, _ = stage(2)
+                with patch.object(worker.ProjectDeployment, 'verify', side_effect=KeyboardInterrupt):
+                    self.assertEqual(run(verified_later, 'apply')['Failure'], 'OperatorCancelled')
+                verify = history_request()
+                reviewed = run(verify, 'pending_inspect')
+                self.assertEqual(reviewed['Disposition'], 'UNLOCK')
+                verify['Review'] = reviewed['Review']
+                self.assertEqual(run(verify, 'pending_apply')['Disposition'], 'VERIFIED')
+                self.assertEqual(run(history_request(), 'history_inspect')['CurrentReleaseId'], verified_later['Token'])
+                self.assertEqual(subprocess.check_output([*docker, 'container', 'ls', '-q', '--filter',
+                                                         'label=com.docker.compose.project=' + project]).decode().strip(),
+                                 reviewed['Services'][0]['Container'][:12])
+                self.assertEqual(subprocess.check_output([*docker, 'volume', 'inspect', volume]), volume_id)
+            finally:
+                selector = 'label=com.docker.compose.project=' + project
+                for resource in ('container', 'network', 'volume'):
+                    ids = subprocess.check_output([*docker, resource, 'ls', '-q', '--filter', selector]).decode().split()
+                    if ids:
+                        flags = ['-f'] if resource == 'container' else []
+                        subprocess.check_call([*docker, resource, 'rm', *flags, *ids], stdout=subprocess.DEVNULL)
 
     def test_project_docker_health_wait_is_bounded_and_checks_container_identity(self):
         with patch.object(os, 'geteuid', return_value=1000, create=True):

@@ -177,11 +177,136 @@ A service without published
 ports receives running-container and image checks. Docker health is checked
 when available. The preview lists each service, previous container, intended
 image and build action. Approve once for the project. A verified backup of
-the active configuration and replaced bind inputs gates updates. After apply, inspect the
-per-service IDs and probe results. If the run reports partial or uncertain
-state, inspect the active configuration, containers and backup before retrying.
+the active configuration and replaced bind inputs gates updates. After apply,
+inspect the per-service IDs and probe results.
 The [two-release acceptance fixture](../T25-QUICK-DEPLOY.md#mount-free-fixture-for-t25c-acceptance)
 changes only the API image.
+
+## Review rollback before approving an update
+
+The deployment plan shows rollback readiness, affected services and the
+recovery actions covered by the deployment confirmation. A ready update
+authorizes one automatic attempt after a confirmed apply or required
+verification failure. Quick Deploy holds the project lock during apply,
+verification and recovery. It rechecks the previous deployment, backup,
+exact previous image IDs and previous required probes before replacing files.
+
+Quick Deploy starts the incoming containers before it can run their health
+checks. By default, it blocks an update before any deployment changes if
+automatic rollback is unavailable. This can happen when the previous release
+has no verification record, a previous image is unavailable, services or bind
+sources are added, or the project has writable named-volume attachments.
+**Verify Known-Good Release** can record a running release with missing checks
+as the baseline for a later update. Enter `m` at the recovery-policy prompt
+to explicitly allow an update with manual recovery. A failed manual-recovery
+update can leave the new containers running. Use that policy when the release
+may migrate data or change persistent state that requires operator review.
+First deployment, cancellation and pre-apply failure skip automatic rollback.
+
+When Quick Deploy can verify the active configuration and exact images but
+its saved health check fails, the plan can show **FIX ONLY**. A finished
+interrupted apply with fully inspectable state can also qualify. Approving
+this plan makes and verifies the usual update backup and deploys the fix
+through normal readiness checks. Automatic rollback is unavailable for that
+run. The other preflight and data-compatibility gates still apply.
+
+An update backup contains the verified previous Compose archive and any
+replaced bind files or directories in `binds/`. Before apply, Quick Deploy
+writes `recovery.json` with the
+target identity, old running image IDs and service state, named-volume
+identities and attachments, and recorded verification criteria. Keep the
+backup private. Recovery uses the old image IDs directly with builds and pulls
+disabled. It restores the old file bytes and recreates only affected services,
+including consumers of replaced bind content. Existing named volumes keep
+their contents and identity. Recreated mounts use `nocopy` for reused volumes.
+
+The report keeps the update failure and rollback result separate. `VERIFIED`
+means the previous Compose bytes, affected image IDs, mounts and required
+previous probes passed verification. `FAILED` means the attempted rollback
+could not be verified. `MANUAL REQUIRED` means Quick Deploy could not safely
+start recovery. `SKIPPED` means no rollback was attempted.
+
+If Quick Deploy reports a pending deployment during inspection, select
+**Recover This Project** on the blocked screen to reuse the current target.
+You can also open **16 → Deployment Management
+→ 3 → Quick Deploy → 3 → Recover Pending Deployment**. Select a project directly
+from the list. Each row shows the saved SSH alias and deployment directory.
+Choose **Enter Deployment Details** from the same list to enter another target.
+If no projects are saved, the CLI opens manual entry directly. It inspects the active
+file, containers, mounts and any available recovery record. Review the
+proposed action. **UNLOCK** means the running release passed verification and
+approval will clear the marker. **RESTORE** shows which verified backup, bind
+sources and exact previous images the CLI can apply. This action requires
+approval and clears the marker after verification. A failed or interrupted
+restore requires a fresh inspection.
+
+Older markers can still provide backup and configuration evidence. Leave
+the backup ID blank to look for a match, or enter the ID from the earlier
+run when multiple records match. These markers lack a remote completion
+receipt. Quick Deploy keeps writes blocked while completion is unknown.
+For manual recovery, first establish that Docker and Compose have finished
+mutating the project. Use Backup Management to verify and test-restore the
+reported archive into a separate directory. Check the active configuration,
+containers, supplemental bind fingerprints, named-volume identities and
+data compatibility before restoring anything. Use the recorded exact image
+IDs and retain `nocopy` on reused volumes. Verify the health and version
+criteria before resolving the retained pending marker.
+
+## Roll back to a selected release
+
+Open **Deployment Management → Rollback Deployment**. Select the saved SSH
+server, managed Compose project and release. Release history shows the image
+references, UTC deployment time, availability and current release. Older
+records can show **Time unknown** when their deployment time was never saved.
+Releases with the same label keep separate IDs, shown in abbreviated form in
+the list and in full on the approval screen.
+Use **Up/Down** and **Enter**, or a displayed number, to select an item on
+the current page. **Page X of Y** shows your position in history.
+**Previous Page** and **Next Page** change pages. Press
+**Esc** or **0** to go back. Open an unavailable entry to read its reason.
+Selecting a release opens the plan. Approve the plan separately to apply it.
+
+Verified releases are indexed on Ubuntu under
+`$HOME/.devops-quick-history`, with Compose archives and bind copies under
+`$HOME/.devops-cli-backups`. Quick Deploy keeps the index, archives and exact
+image IDs associated with the target account, Docker daemon, project and
+directory. Keep those images in Docker and the archives available across
+CLI restarts. A T26 archive can qualify when its recovery record links it
+to a verified release and its required Compose and bind files are intact.
+Backups without enough evidence for the selected project appear unavailable
+when they can be linked to it.
+
+The plan shows the current and selected releases, exact images, services
+to recreate, bind sources to restore and named volumes to preserve.
+Quick Deploy rechecks the selection and backs up and verifies the current
+Compose file and bind sources before restoring. It verifies the restored
+configuration, image IDs, volume attachments and the selected release’s
+recorded health and version checks. It then records that release as active.
+Use normal Quick Deploy to apply a corrected release after rollback.
+
+Rollback requires matching service, bind-source and named-volume topology,
+verified volume identities, complete archive files and locally available
+exact images. Writable persistent mounts and deployment history across a
+declared migration or manual-recovery boundary block selectable rollback.
+Declare a release that can migrate persistent data by choosing manual
+recovery when you deploy it. Rollback preserves named-volume contents.
+
+An interrupted CLI or SSH session can leave Compose running on Ubuntu. The
+project lock blocks deploy and rollback while a tracked operation holds it.
+Once that lock is free, open **Deployment Management → Rollback Deployment**
+to select a verified release even if the earlier pending marker has no usable
+completion receipt. The plan shows that uncertainty and the observed image IDs.
+After approval, rollback verifies a fresh backup of the current configuration
+and bind sources, replaces the pending marker, and retains the earlier staging
+files. You can select the active release while an operation is pending if its
+archive and exact images are available and the project can be safely inspected.
+
+Quick Deploy and **Verify Current Deployment** still require a completion
+receipt before accepting an earlier operation. Use **Verify Current Deployment**
+to run the saved checks on an applied release without recreating it. After an
+inspectable unhealthy deployment with confirmed completion, either roll back
+or use Quick Deploy for a fix. If the worker cannot verify project identity,
+storage compatibility, or the selected archive, the menu reports that blocker.
 
 ## Build an image on Ubuntu
 
@@ -272,12 +397,10 @@ backup ID in the report to inspect the target. A disconnected session can leave
 the new `compose.yaml` or bind inputs published while the workload state is
 unconfirmed. Quick Deploy attempts a read-only observation and keeps the
 backup and any unconfirmed staging path in the report. The target's
-`.devops-quick-storage-pending` marker blocks another deployment after an
-unconfirmed storage apply. Inspect the current configuration, mount sources,
-containers, volumes and retained backup before resolving the marker and
-retrying. When Quick Deploy confirms the storage and running containers but a
-health or version probe fails, correct the probe or service and retry through
-Quick Deploy. T26 covers the recovery workflow.
+`.devops-quick-storage-pending` marker points to the interrupted operation’s
+remote journal. Quick Deploy checks the completion receipt and inspects the
+current state before permitting a new mutation. See the rollback and
+verification flow above.
 
 See the [T25 task and live acceptance steps](../T25-QUICK-DEPLOY.md).
 

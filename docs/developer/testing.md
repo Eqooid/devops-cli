@@ -1,5 +1,182 @@
 # Testing
 
+## T26a selectable deployment rollback
+
+Run the five PowerShell suites and both Ubuntu shell fixtures listed under
+T26. The Quick Deploy PowerShell suite covers page navigation, duplicate
+labels, unavailable entries, cancellation before applying, and the normal
+readiness and confirmation flow for an unhealthy release.
+
+The Linux worker suite adds history, backup integrity, missing-image and
+completion-gate checks. A repeated image tag can leave the published Compose
+checksum unchanged after an interruption. The worker checks the observed
+runtime and bind contents against both saved plans before identifying the
+active release. A health failure during the final check of an otherwise
+unchanged container leads to fix-only approval, while T24's mandatory
+readiness findings still apply.
+
+T26 persisted the active verification record in `.devops-quick-release.json`
+and retained update archives with their `recovery.json` evidence. T26a adds
+the per-project history index and archives each newly verified release. The
+pending marker points to the operation journal and Compose receipt under the
+deployment directory. The journal and receipt survive a CLI restart. The
+Linux project lock remains held while the worker or its Compose supervisor
+is running.
+
+To run the live T26a scenario, use a disposable
+Ubuntu Docker daemon and three dedicated, distinct Node images. The v1
+fixture image is temporarily removed and reloaded to exercise missing-image
+handling. Use tags reserved for this test and no other containers or image
+aliases for those IDs.
+
+```bash
+docker pull node:24-bookworm-slim
+for version in v1 v2 v3; do
+    container=$(docker create --network none node:24-bookworm-slim)
+    docker commit --change "LABEL devops.fixture=$version" "$container" "devops-t26a-node:$version"
+    docker rm "$container"
+done
+DEVOPS_T26A_IMAGES=devops-t26a-node:v1,devops-t26a-node:v2,devops-t26a-node:v3 \
+  python3 -B tests/SSH/Remote/QuickDeployWorker.Tests.py src/SSH/Remote/Deployment/RemoteQuickDeploy.py \
+  QuickDeployTests.test_live_selectable_rollback_and_interrupted_fix
+```
+
+The fixture applies v1, v2 and v3 and reopens release history with a fresh
+worker request. It checks the v1 image ID, bind bytes and probes after
+rollback, preserves the named volume, and deploys a corrected release.
+It terminates the calling worker while the Compose supervisor owns the
+project lock, checks that deploy and rollback are blocked, then lets the
+operation finish with HTTP 503. It checks that rollback and corrected
+deployment are available after inspection. It also verifies a healthy
+interrupted apply without recreating the container and checks that inspecting
+or rejecting a rollback with a damaged archive or missing image leaves the
+active configuration intact.
+
+**Verification status, 2026-12-10.** The five PowerShell suites passed
+116 tests. The Ubuntu worker passed 51 unit checks with four
+platform-specific or opt-in checks skipped. Both Ubuntu shell fixtures
+and the live T25d storage fixture passed. The scripted Windows menus used
+pinned OpenSSH to an isolated Ubuntu 24.04 WSL Docker 29.1.3 daemon with
+Compose v2.40.3. Fresh PowerShell
+processes deployed v1, v2 and v3, selected v1 from recorded history, restored
+its exact image ID, and deployed corrected v3 through normal Quick Deploy.
+The loopback health and version probes passed after rollback and redeploy.
+Declining rollback preserved the active v3 Compose checksum, container ID,
+health and version.
+
+The live T26a Ubuntu fixture passed. Killing the worker during apply kept
+both mutation paths blocked with `DeploymentBusy`. After Compose completed,
+the service returned HTTP 503 and the worker offered rollback and a
+corrected deploy. The fixture verified the restored v1 image and probes,
+preserved volume identity, deployed a fix through an unhealthy state, and
+verified an interrupted healthy release without recreating its container.
+A damaged archive and a removed exact image each blocked rollback while
+the active Compose checksum stayed the same. Interactive SSH sudo
+acceptance remains pending.
+
+**Verification rerun, 2026-12-12.** Windows PowerShell and pinned OpenSSH
+connected to a disposable Ubuntu 24.04 WSL Docker 29.1.3 daemon with Compose
+v2.40.3. Fresh CLI sessions deployed v1, v2, and v3. Declining a reviewed
+rollback preserved the v3 container ID, image ID, Compose checksum, and
+probe responses. Confirming rollback restored v1's exact image ID and
+passed its health and version probes. The next Quick Deploy passed its
+normal T24 preflight, backed up v1, and verified v3 again.
+
+The five deployment-related Pester suites passed 118 tests. The UI menu
+suite passed 24 more. The Ubuntu worker run with Compose enabled passed
+53 tests and skipped two Windows-only tests and two opt-in live fixtures.
+The T23b backup and T24 preflight shell fixtures both passed. The live T25d
+fixture separately passed its bind restore and named-volume retention checks.
+
+The live T26a fixture also passed. Killing the calling worker left both deploy
+and rollback blocked while the Compose supervisor held the lock. After the
+receipt recorded completion, the HTTP 503 release could be rolled back or
+replaced with a fix. The fixture also verified an applied release after a
+verification interruption without recreating its container. A damaged archive
+and a missing exact image blocked rollback and preserved the active Compose
+file. Interactive SSH sudo acceptance is still pending.
+
+The missing-receipt follow-up passed 75 Quick Deploy Pester tests and 53
+Ubuntu worker tests, with five opt-in or platform-specific worker tests
+skipped. On disposable Ubuntu Docker, v2 remained active when Quick Deploy
+reported `OperationCompletionUnknown` and when the rollback plan was previewed.
+Confirming the selected v1 rollback restored its exact image and passing
+health and version probes and cleared the stale pending marker.
+
+## T26 post-deployment verification and recovery
+
+Run the Quick Deploy, Deployment Profiles, Remote Backup, Deployment
+Preflight and Remote Docker PowerShell suites in separate Windows PowerShell
+5.1 processes with Pester 3.4.0. On Ubuntu, run the Quick Deploy worker suite
+and the backup and deployment preflight shell fixtures. The T25d Docker
+command below also exercises a failed update with a restored bind file and
+directory and an existing empty read-only named volume.
+
+```powershell
+foreach ($suite in 'QuickDeploy','DeploymentProfiles','RemoteBackup','DeploymentPreflight','RemoteDocker') {
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Import-Module Pester -RequiredVersion 3.4.0; Invoke-Pester -Script ./tests/SSH/Remote/$suite.Tests.ps1 -EnableExit"
+}
+```
+
+```bash
+python3 -B tests/SSH/Remote/QuickDeployWorker.Tests.py src/SSH/Remote/Deployment/RemoteQuickDeploy.py
+bash tests/SSH/Remote/RemoteBackupWorker.Tests.sh src/SSH/Remote/Backup/RemoteBackup.sh
+bash tests/SSH/Remote/DeploymentPreflightWorker.Tests.sh src/SSH/Remote/Deployment/RemoteDeploymentPreflight.sh
+```
+
+For the two-service menu acceptance, use a disposable SSH-accessible Ubuntu
+Docker project with ports 18080 and 18081 available. Build `fixture/web:v1`,
+`fixture/api:v1` and `fixture/api:v2` from `tests/fixtures/t25c/Dockerfile`
+with the corresponding `SERVICE` and `RELEASE` build arguments before opening
+the menu.
+
+1. Through **Enter Deployment Details**, deploy `compose-v1.yaml`. Use `/health`
+   and `/version` for both services with expected bodies `web-v1` and `api-v1`.
+   Record the web container ID, API image ID and active Compose checksum.
+2. On this disposable daemon, optionally move the `fixture/api:v1` tag to the
+   v2 image to demonstrate that recovery uses the recorded image ID. Keep the
+   old image on the daemon.
+3. With the same project and target, select `compose-v2-unhealthy.yaml` and
+   expect `api-v2` for the incoming API. Review `READY` rollback readiness and
+   approve the plan. The API deliberately returns HTTP 503.
+4. Confirm the update reports failure and rollback reports `VERIFIED`.
+   Compare the restored Compose checksum, the recovered API image ID and the
+   unchanged web container ID with the first deploy. Confirm both v1 version
+   responses and HTTP health checks. Verify the reported backup independently.
+
+**Verification status, 2026-12-08.** The Windows menu accepted scripted
+operator input and used real SSH with a pinned host key to an isolated
+Ubuntu 24.04 WSL Docker 27.5.1 daemon with Compose v2.31.0. The plan showed
+`READY`. API v2 ran and returned HTTP 503, so the report recorded
+`DeploymentOutcome = FAILED` and `RollbackStatus = VERIFIED` for `api`.
+The old API tag had been moved to the v2 image.
+
+| Evidence | Before the update and after recovery |
+| --- | --- |
+| Web container ID | `55fdc60efecfddb56de3ba88da0d3ca3e70c4610731153d79ec42afc38076044` |
+| API image ID | `sha256:5c0e3bef06b414257c99024aec7f1ecb78fb286d96f0f467653f0fb3055c4337` |
+| Active Compose SHA-256 | `9bd3a6ecb7c034d261595656d6f50dd612f85ba4c2bafe8a24ac816a9ce4e08b` |
+
+Both health requests returned 200 and the version requests returned `web-v1`
+and `api-v1`. Backup `9d759c840e3e44fa90cb1542e8086049` passed an independent
+T23b Verify and its archived Compose checksum matched the active v1 file.
+A subsequent menu run recognized the recovered release as ready. Declining
+the update preserved the Compose checksum, container IDs and probe results.
+The Ubuntu live worker fixture also verified restored bind bytes, an empty
+directory, unchanged peer containers, and preservation of a read-only named
+volume that stayed empty across apply and rollback. The five PowerShell suites
+passed 104 tests. The full Ubuntu Quick Deploy suite passed 44 tests with two
+Windows-only cases skipped, and both shell fixtures passed. Interactive SSH sudo
+acceptance remains pending. The sudo bootstrap and relay are covered by
+automated tests.
+
+The pending-recovery regressions cover cancelled approval, a changed review,
+unlock after verification, restore failure retaining the marker, and release
+verification from a supplied backup for an older marker. They also cover the
+known-good Compose reference path for missing metadata, including bind content
+mismatch and an approved unlock without applying Compose. Run these with the
+same Quick Deploy PowerShell and Ubuntu commands above.
+
 ## T25d Compose storage
 
 Run the Windows orchestration and Compose discovery tests in a fresh PowerShell

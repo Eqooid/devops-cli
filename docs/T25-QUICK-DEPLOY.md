@@ -130,11 +130,11 @@ to Compose. Docker then leaves an existing empty volume empty even if the new
 image has files at its mount destination. First deployments retain Docker's
 default behavior.
 
-A storage operation creates `.devops-quick-storage-pending` under the target
-before promoting files or applying services. Successful verification removes
-it. An unconfirmed operation retains the backup and blocks subsequent deploys
-until the operator has checked the active configuration, mounted files,
-containers and volumes and resolved the marker. Automatic rollback is T26.
+Quick Deploy creates `.devops-quick-storage-pending` before active changes.
+Verified deployment or verified rollback clears it. An interrupted operation
+retains the backup and journal. Quick Deploy checks remote completion and
+the live project before allowing a new deployment or selectable rollback.
+See [rollback eligibility and recovery](user/quick-deploy.md#roll-back-to-a-selected-release).
 
 #### Disposable Docker acceptance
 

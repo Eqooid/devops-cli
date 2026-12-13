@@ -4,15 +4,51 @@ function New-QuickDeployCommand {
     $payload = ConvertTo-QuickDeployCompressedData ([Text.Encoding]::UTF8.GetBytes(($Request | ConvertTo-Json -Depth 10 -Compress)))
     $python = 'import base64,gzip,json,lzma,sys,types; raw=base64.b64decode(sys.argv[1][1:]); docker,quick=(lzma if sys.argv[1][0]=="x" else gzip).decompress(raw).split(bytes(1),1); docker_diagnostics=types.ModuleType("devops_docker"); exec(docker,docker_diagnostics.__dict__); exec(quick); result=main(json.loads(gzip.decompress(base64.b64decode(sys.argv[2]))))'
     if ($Terminal) {
-        $script = "stty -echo </dev/tty || exit 70`nexec python3 -I -c '$python' `"`$1`" `"`$2`""
+        # The attached terminal receives only a launcher. The batch relay streams the worker through the session socket.
+        $bootstrap = @'
+import base64, gzip, json, lzma, os, re, socket, struct, sys, types
+baseline = json.loads(gzip.decompress(base64.b64decode(sys.argv[1])))
+token = baseline["Session"]
+if not re.fullmatch("[a-f0-9]{32}", token):
+    sys.exit(1)
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    listener.bind("\0devops-quick-session-" + token)
+    listener.listen(1)
+    listener.settimeout(90)
+    channel, _ = listener.accept()
+    with channel, channel.makefile("rb") as source:
+        channel.settimeout(10)
+        _, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        if uid != os.geteuid():
+            sys.exit(1)
+        frame = source.readline(131072)
+        if not re.fullmatch(rb"[xg][A-Za-z0-9+/=]+\n", frame):
+            sys.exit(1)
+        archive = base64.b64decode(frame[1:])
+        docker, worker = (lzma if frame[0] == 120 else gzip).decompress(archive).split(bytes(1), 1)
+        docker_diagnostics = types.ModuleType("devops_docker")
+        exec(docker, docker_diagnostics.__dict__)
+        exec(worker)
+        os.umask(0o077)
+        channel.sendall(b"OK\n")
+    listener.settimeout(None)
+    serve_session(baseline, listener)
+'@
+        $encodedBootstrap = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($bootstrap))
+        $script = "stty -echo </dev/tty || exit 70`nexec python3 -I -c 'import base64,sys; exec(base64.b64decode(sys.argv.pop(1)))' $encodedBootstrap `"`$2`""
         $encoded = ConvertTo-QuickDeployCompressedData ([Text.Encoding]::UTF8.GetBytes($script))
         $sessionLimit = if ($Request.ProjectServices) { 7200 } else { 900 }
-        return "timeout --foreground --kill-after=3s ${sessionLimit}s bash -c 'source <(printf %s $encoded | base64 -d | gzip -dc)' devops-quick $Worker $payload"
+        return "timeout --foreground --kill-after=3s ${sessionLimit}s bash -c 'source <(printf %s $encoded | base64 -d | gzip -dc)' devops-quick bootstrap $payload"
     }
     $limit = switch ($Request.Action) { build_image { 630 }; pull_image { 360 }; build_inputs { 285 }; apply { 155 }; inspect { 140 }; close { 8 }; default { 100 } }
     if ($Request.ProjectServices -and $Request.Action -in 'inspect','apply','verify','backup_binds') {
         $limit += 60 * $Request.ProjectServices.Count
     }
+    if ($Request.Recovery -and $Request.Action -ceq 'apply') {
+        $limit = 300 + 180 * [Math]::Max(1, @($Request.ProjectServices).Count)
+    }
+    if ($Request.Action -in 'pending_inspect','pending_apply') { $limit = 600 }
+    if ($Request.Action -in 'history_inspect','history_apply') { $limit = 900 }
     $python += '; print(json.dumps(result,sort_keys=True))'
     $prefix = "timeout --kill-after=2s ${limit}s python3 -I -c"
     $encodedPython = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($python))
@@ -84,7 +120,7 @@ function Start-QuickDeploySudoSession {
     $sessionRequest.Action = 'session'
     $sessionRequest.Session = [guid]::NewGuid().ToString('N')
     $sessionRequest.Remove('BindInputs')
-    $command = New-QuickDeployCommand (Get-QuickDeployWorkerSource) $sessionRequest -Terminal
+    $command = New-QuickDeployCommand -Request $sessionRequest -Terminal
     if ($command.Length -gt 31000) { throw 'Quick Deploy terminal request is too large.' }
     $terminal = Invoke-SSHCommand -HostAlias $HostAlias -Command $command -QuickDeployTerminal
     [pscustomobject]@{ Id = $sessionRequest.Session; Terminal = $terminal; ConsoleState = $consoleState; Starting = $true }
@@ -204,7 +240,8 @@ function New-QuickDeployReadinessPlan {
 function Get-QuickDeployInputError {
     param([string]$HostAlias, [System.Collections.IDictionary]$Plan, $Report)
 
-    if (@($Plan.Keys | Where-Object { $_ -notin 'ComposeFile','TargetDirectory','Project','Service','Image','HealthPath','VersionPath','ExpectedVersion','BuildContext','Dockerfile','BuildArgs','ProbePort','ServiceProbes' }).Count -or
+    if (@($Plan.Keys | Where-Object { $_ -notin 'ComposeFile','TargetDirectory','Project','Service','Image','HealthPath','VersionPath','ExpectedVersion','BuildContext','Dockerfile','BuildArgs','ProbePort','ServiceProbes','ManualRecovery' }).Count -or
+        ($Plan.Contains('ManualRecovery') -and $Plan.ManualRecovery -isnot [bool]) -or
         ($Plan.Contains('ProbePort') -and ($Plan.ProbePort -cnotmatch '\A[1-9][0-9]{0,4}\z' -or [int]$Plan.ProbePort -gt 65535)) -or
         $HostAlias -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._-]*\z' -or
         $Plan.Project -isnot [string] -or $Plan.Service -isnot [string] -or
@@ -444,7 +481,8 @@ function Invoke-QuickDeploy {
         [scriptblock]$ApproveDockerSudo,
         [scriptblock]$ReadBuildSettings,
         $ResolvedCompose,
-        [switch]$InteractiveAuthentication
+        [switch]$InteractiveAuthentication,
+        [switch]$VerifyPendingRelease
     )
 
     $report = [pscustomobject][ordered]@{
@@ -459,6 +497,8 @@ function Invoke-QuickDeploy {
         LastVerified = 'None'; Health = $null; Version = $null; ObservedImageId = $null
         Observation = $null; StagingPath = $null; BuildStagingPath = $null; BuildCleanupStatus = 'NOT RUN'; BuildSettings = $null
         ImageAction = $null; Uncertainty = $null; Services = $null; Storage = $null
+        RollbackStatus = 'SKIPPED'; RollbackReason = $null; RollbackServices = $null; RollbackRuntime = $null
+        FailedServices = $null; RecoveryAction = $null
     }
     $report.Reason = Get-QuickDeployInputError $HostAlias $Plan $report
     if ($report.Reason) { return $report }
@@ -515,8 +555,11 @@ function Invoke-QuickDeploy {
     $token = [guid]::NewGuid().ToString('N')
     $request = @{
         Action = 'inspect'; Directory = $Plan.TargetDirectory; Project = $Plan.Project; Service = $Plan.Service
-        Image = $Plan.Image; Token = $token; Length = $source.Length
+        Image = $Plan.Image; Token = $token; Length = $source.Length; Recovery = $true
+        ManualRecovery = ($Plan.ManualRecovery -eq $true)
+        HealthPath = $healthPath; VersionPath = $versionPath; VersionHash = $versionHash
     }
+    if ($VerifyPendingRelease) { $request.VerifyPendingRelease = $true }
     $ssh = @{ HostAlias = $HostAlias; InteractiveAuthentication = $InteractiveAuthentication }
     $jobs = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
     if ($Plan.ServiceProbes -or $ResolvedCompose.Storage -or $Plan.HealthPath -ceq '-') {
@@ -615,6 +658,62 @@ function Invoke-QuickDeploy {
             if ($approved.Changed) { $report.Reason += " ($($approved.Changed -join ', '))" }
             return $report
         }
+        if ($VerifyPendingRelease) {
+            if ($approved.PendingReview -cnotmatch '\A[a-f0-9]{64}\z') {
+                $report.Reason = Get-QuickDeployReason 'InvalidRemoteOutput'
+                return $report
+            }
+            $report.Stage = 'Confirmation'
+            $report.Services = $approved.Services
+            $preview = [pscustomobject]@{
+                Target = $HostAlias; Project = $Plan.Project; Directory = $Plan.TargetDirectory; ComposeFile = $path
+                ActiveComposeSHA256 = $approved.ComposeSHA256; Services = $approved.Services
+                Action = if ($approved.HadPendingMarker) { 'Record the verified running release and clear the pending marker.' }
+                    else { 'Record the verified running release as the rollback baseline.' }
+            }
+            $terminalApproval = @{}
+            $readApproval = $null
+            if ($sudoSession) {
+                $readApproval = {
+                    if (-not $terminalApproval.ContainsKey('Approved')) {
+                        $terminalRequest = $request.Clone()
+                        $terminalRequest.Action = 'confirm'
+                        $reply = Invoke-QuickDeployWorker @ssh -Request $terminalRequest -SudoSession $sudoSession
+                        $terminalApproval.Approved = $reply.Status -ceq 'OK' -and $reply.Approved -is [bool] -and $reply.Approved
+                    }
+                    $terminalApproval.Approved
+                }
+            }
+            $confirmation = & $ConfirmDeployment $preview $readApproval
+            if ($confirmation -isnot [bool] -or -not $confirmation -or ($sudoSession -and -not (& $readApproval))) {
+                $report.Status = 'CANCELLED'
+                $report.Reason = 'Release verification confirmation was declined or cancelled.'
+                return $report
+            }
+            $report.Stage = 'Recheck'
+            if (($Plan | ConvertTo-Json -Depth 5 -Compress) -cne $planSnapshot -or
+                -not (Test-QuickDeployComposeSnapshot $path $original $ResolvedCompose.EnvironmentHash)) {
+                $report.Reason = 'The known-good Compose inputs changed after review.'
+                return $report
+            }
+            if ($hasBinds) {
+                try { Assert-QuickDeployBindInputs $path $bindInputs }
+                catch { $report.Reason = $_.Exception.Message; return $report }
+            }
+            $request.PendingReview = $approved.PendingReview
+            $cleared = Invoke-QuickDeployWorker @ssh -Request $request -Source $source -SudoSession $sudoSession
+            if ($cleared.Status -cne 'OK' -or $cleared.Published -ne $true -or $cleared.PendingReview -cne $approved.PendingReview) {
+                $code = if ($cleared.Status -ceq 'OK') { 'InvalidRemoteOutput' } else { $cleared.Status }
+                $report.Reason = Get-QuickDeployReason $code
+                if ($null -eq $cleared.Published -or $cleared.Published) { $report.Status = 'UNVERIFIED' }
+                return $report
+            }
+            $report.Stage = 'Complete'; $report.Status = 'SUCCESS'; $report.Success = $true
+            $report.LastVerified = if ($cleared.HadPendingMarker) { 'Running release verified and pending marker cleared' }
+                else { 'Running release verified and recorded as the rollback baseline' }
+            $report.Services = $cleared.Services
+            return $report
+        }
         if ($report.DockerMode -eq 'Ordinary') { $report.OrdinaryDockerAccess = 'VERIFIED' }
         $report.DeploymentType = $approved.Previous.Type
         $report.ApprovedImageId = $approved.Model.ImageId
@@ -640,13 +739,20 @@ function Invoke-QuickDeploy {
         }
         $bindings = if ($approved.Model.Bindings) { $approved.Model.Bindings } else { $approved.Model }
         $oldBindings = if ($approved.Previous.Model.Bindings) { $approved.Previous.Model.Bindings } else { $approved.Previous.Model }
+        $stoppedPorts = @()
         if ($request.ProjectServices) {
             $bindings = $approved.Model.Bindings
             $oldBindings = $approved.Previous.Model.Bindings
+            $stoppedPorts = @($approved.Previous.Model.Services | Where-Object {
+                $approved.Previous.Runtime.($_.Service).State
+            } | ForEach-Object { $_.Bindings.Port })
             $report.PublishedBinding = @($bindings | ForEach-Object { "$($_.HostIP):$($_.Port) -> $($_.ContainerPort)/tcp" }) -join ', '
             $report.ProbeOrigin = 'Ubuntu target loopback for each configured HTTP probe'
         }
-        $readinessPlan.RequiredPorts = @($bindings | Where-Object { $_.Port -notin $oldBindings.Port } | ForEach-Object { [int]$_.Port })
+        elseif ($approved.Previous.Runtime.State) { $stoppedPorts = @($oldBindings.Port) }
+        $readinessPlan.RequiredPorts = @($bindings | Where-Object {
+            $_.Port -notin $oldBindings.Port -or $_.Port -in $stoppedPorts
+        } | ForEach-Object { [int]$_.Port })
         if ($report.DeploymentType -eq 'Update') {
             # For a reused port, only Docker can attribute the existing binding to this Compose project.
             $readinessPlan.BackupFiles = @($report.Destination)
@@ -839,6 +945,30 @@ function Invoke-QuickDeploy {
             $preview | Add-Member -NotePropertyName Storage -NotePropertyValue $storage
             if ($replacedBinds.Count) { $preview.Backup += " and prior bind inputs: $($replacedBinds.Name -join ', ')" }
         }
+        if ($approved.Rollback) {
+            $preview | Add-Member -NotePropertyName RollbackReadiness -NotePropertyValue $approved.Rollback.Status
+            $preview | Add-Member -NotePropertyName RollbackServices -NotePropertyValue ($approved.Rollback.Services -join ', ')
+            if ($approved.Previous.Model.FileHash) {
+                $preview | Add-Member -NotePropertyName PreviousComposeSHA256 -NotePropertyValue $approved.Previous.Model.FileHash
+            }
+            $preview | Add-Member -NotePropertyName RollbackPolicy -NotePropertyValue $(if ($approved.Rollback.Status -ceq 'READY') {
+                'Approval permits one attempt after confirmed changes fail. Restore the verified Compose and bind backup, recreate affected services with their exact previous images, and verify previous probes. Backup and previous health are rechecked before active changes.'
+            } else {
+                $reason = Get-QuickDeployReason $approved.Rollback.Blocker
+                if ($approved.Rollback.BlockedServices) { "$reason Services: $($approved.Rollback.BlockedServices -join ', ')." }
+                else { $reason }
+            })
+        }
+        if ($report.DeploymentType -ceq 'Update' -and $approved.Rollback -and
+            $approved.Rollback.Status -cnotin 'READY','FIX ONLY' -and -not $request.ManualRecovery) {
+            $preview | Add-Member -NotePropertyName ApprovalBlocked -NotePropertyValue (Get-QuickDeployReason 'RollbackNotReady')
+            $null = & $ConfirmDeployment $preview $null
+            $report.Stage = 'Plan'
+            $report.InspectionCode = 'RollbackNotReady'
+            $report.RollbackReason = $approved.Rollback.Blocker
+            $report.Reason = "$($preview.ApprovalBlocked) $($preview.RollbackPolicy)"
+            return $report
+        }
         $report.Stage = 'Confirmation'
         $terminalConfirmation = @{}
         $readTerminalConfirmation = $null
@@ -914,7 +1044,7 @@ function Invoke-QuickDeploy {
             if ($current.Changed) { $report.Reason += " ($($current.Changed -join ', '))" }
             return $report
         }
-        foreach ($field in @('Identity','Previous','Model')) {
+        foreach ($field in @('Identity','Previous','Model','Rollback')) {
             if (($current.$field | ConvertTo-Json -Depth 10 -Compress) -cne ($approved.$field | ConvertTo-Json -Depth 10 -Compress)) {
                 $report.Reason = "Approved $field changed after confirmation."
                 if ($field -eq 'Model') {
@@ -925,7 +1055,7 @@ function Invoke-QuickDeploy {
             }
         }
         $request.Remove('Length')
-        $request.Approved = @{ Identity = $approved.Identity; Model = $approved.Model; Previous = $approved.Previous }
+        $request.Approved = @{ Identity = $approved.Identity; Model = $approved.Model; Previous = $approved.Previous; Rollback = $approved.Rollback }
         foreach ($job in $jobs.Values) {
             if ($job.Pull) {
                 $report.Stage = 'ImagePull'
@@ -1083,6 +1213,46 @@ function Invoke-QuickDeploy {
             }
             $request.Action = 'apply'
             $applied = Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $sudoSession
+            if ($approved.Rollback -and $applied.Status -ceq 'OK' -and -not $applied.Rollback) {
+                $applied = [pscustomobject]@{ Status = 'InvalidRemoteOutput'; Published = $null }
+            }
+            if ($approved.Rollback) {
+                $report.RollbackStatus = if ($applied.Rollback) { $applied.Rollback.Status }
+                    elseif ($backupId -and ($applied.Published -or $null -eq $applied.Published)) { 'MANUAL REQUIRED' }
+                    else { 'SKIPPED' }
+                $report.RollbackServices = if ($applied.Rollback) { $applied.Rollback.Services -join ', ' } else { $approved.Rollback.Services -join ', ' }
+                $report.RollbackRuntime = $applied.Rollback.Runtime
+                if ($applied.Rollback.Reason) { $report.RollbackReason = Get-QuickDeployReason $applied.Rollback.Reason }
+                if (($applied.Published -or $null -eq $applied.Published) -and $report.RollbackStatus -cne 'VERIFIED' -and
+                    ($applied.Failure -or $applied.Status -cne 'OK')) {
+                    $cleanup = $false
+                    $backupAction = if ($backupId) { " Verify backup $backupId in Backup Management and review recovery.json under that backup ID." }
+                    $report.RecoveryAction = "Inspect the active Compose file, bind sources, service IDs and volume attachments on $HostAlias before changing anything.$backupAction Confirm data compatibility and service health before clearing the pending marker."
+                }
+            }
+            if ($applied.Failure) {
+                $report.Stage = $applied.FailureStage
+                $report.Reason = Get-QuickDeployReason $applied.Failure
+                $report.FailedServices = $applied.FailureServices -join ', '
+                $report.Status = if ($applied.Failure -in 'ComposeUnconfirmed','StateUnverified','TimedOut','DaemonConnectionFailed','SudoFailed','SudoAuthenticationRequired','SudoCommandFailed','DaemonIdentityUnverified' -or
+                    ($applied.Published -and $applied.Failure -ceq 'OperatorCancelled')) { 'UNVERIFIED' }
+                    elseif ($applied.Failure -ceq 'OperatorCancelled') { 'CANCELLED' } else { 'FAILED' }
+                if ($applied.Failure -ceq 'BackupContentMismatch') {
+                    $report.BackupStatus = $applied.Failure; $report.BackupVerified = $false
+                }
+                if ($applied.Published) {
+                    $report.DeploymentOutcome = $report.Status
+                    $report.ComposeOutcome = if ($report.Stage -cne 'Apply') { 'COMPLETED' } elseif ($applied.Failure -ceq 'ComposeUpFailed') { 'FAILED' } else { 'UNVERIFIED' }
+                    $report.LastVerified = if ($report.RollbackStatus -ceq 'VERIFIED') { 'Previous configuration, runtime, mounts and required probes verified' }
+                        elseif ($report.Stage -cne 'Apply') { 'Approved Compose file published and Compose up returned successfully' }
+                        else { 'Active deployment changes started' }
+                }
+                $report.Observation = $applied.Observation
+                if ($applied.Verification.Services) { $report.Services = $applied.Verification.Services }
+                $report.Health = $applied.Verification.Health
+                $report.Version = $applied.Verification.Version
+                return $report
+            }
             if ($applied.Status -cne 'OK') {
                 if ($applied.Status -ceq 'BackupContentMismatch') {
                     $report.BackupStatus = $applied.Status
@@ -1095,7 +1265,7 @@ function Invoke-QuickDeploy {
                 $report.ChangedFields = $applied.Changed
                 if ($request.ProjectServices) { $report.Reason += " Project services: $($request.ProjectServices.Service -join ', ')." }
                 if ($applied.Published -or $unverified) {
-                    $cleanup = -not ($unverified -or $ResolvedCompose.Storage)
+                    $cleanup = -not ($unverified -or $ResolvedCompose.Storage -or $report.RecoveryAction)
                     $report.DeploymentOutcome = 'UNVERIFIED'
                     $report.ComposeOutcome = if ($applied.Status -eq 'ComposeUpFailed') { 'FAILED' } else { 'UNVERIFIED' }
                     if ($applied.Published) { $report.LastVerified = 'Active deployment changes started' }
@@ -1118,7 +1288,8 @@ function Invoke-QuickDeploy {
             $request.Action = 'verify'
             $request.HealthPath = $healthPath
             if ($versionPath) { $request.VersionPath = $versionPath; $request.VersionHash = $versionHash }
-            $checked = Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $sudoSession
+            $checked = if ($applied.Verification) { $applied.Verification } else { Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $sudoSession }
+            if ($applied.Verification) { $checked | Add-Member -NotePropertyName Status -NotePropertyValue 'OK' }
             if ($checked.Status -cne 'OK') {
                 if ($ResolvedCompose.Storage) { $cleanup = $false }
                 $report.Status = if ($checked.Status -in 'TransportUnverified','StateUnverified','SshFailed','SudoSessionLost','InvalidRemoteOutput') { 'UNVERIFIED' } elseif ($checked.Status -ceq 'OperatorCancelled') { 'CANCELLED' } else { 'FAILED' }
@@ -1216,6 +1387,119 @@ function Invoke-QuickDeploy {
     }
 }
 
+function Invoke-QuickDeployPendingRecovery {
+    param([string]$HostAlias, [string]$Project, [string]$Directory, [string]$BackupId,
+        [scriptblock]$ApproveDockerSudo, [scriptblock]$ConfirmRecovery)
+
+    if ($Project -cnotmatch '\A[a-z0-9][a-z0-9_-]{0,62}\z' -or -not (Test-DeploymentRemotePath $Directory) -or
+        $Directory.Contains(',') -or [Text.Encoding]::UTF8.GetByteCount($Directory) -gt 4000 -or
+        ($BackupId -and $BackupId -cnotmatch '\A[a-f0-9]{32}\z')) {
+        throw 'Supply a valid Compose project, canonical Ubuntu directory, and an optional 32-character backup ID.'
+    }
+    $request = @{
+        Action = 'pending_inspect'; Directory = $Directory; Project = $Project; Service = 'web'
+        Token = [guid]::NewGuid().ToString('N'); BackupId = $BackupId; Recovery = $true
+    }
+    $ssh = @{ HostAlias = $HostAlias; InteractiveAuthentication = $true }
+    $session = $null
+    try {
+        Initialize-SSHAuthentication -HostAlias $HostAlias
+        $review = Invoke-QuickDeployWorker @ssh -Request $request
+        if ($review.Status -ceq 'PermissionDenied' -and $review.SudoSocket -cmatch '\A[a-f0-9]{64}\z' -and
+            $null -ne $review.Uid -and $ApproveDockerSudo -and (& $ApproveDockerSudo $HostAlias) -eq $true) {
+            $request.SudoSocket = $review.SudoSocket
+            $request.ExpectedUid = $review.Uid
+            $session = Start-QuickDeploySudoSession $HostAlias $request
+            $ssh.InteractiveAuthentication = $false
+            $review = Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $session
+        }
+        if ($review.Status -cne 'OK' -or $review.Disposition -cnotin 'UNLOCK','RESTORE') { return $review }
+        if ($review.Review -cnotmatch '\A[a-f0-9]{64}\z') { return [pscustomobject]@{ Status = 'InvalidRemoteOutput' } }
+        $approved = & $ConfirmRecovery $review ([bool]$session)
+        if ($approved -isnot [bool] -or -not $approved) { return [pscustomobject]@{ Status = 'OperatorCancelled' } }
+        if ($session) {
+            $request.Action = 'confirm'
+            $confirmation = Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $session
+            if ($confirmation.Status -cne 'OK') { return $confirmation }
+            if ($confirmation.Approved -isnot [bool] -or -not $confirmation.Approved) {
+                return [pscustomobject]@{ Status = 'OperatorCancelled' }
+            }
+        }
+        $request.Action = 'pending_apply'
+        $request.Review = $review.Review
+        Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $session
+    } finally {
+        if ($session) { Stop-QuickDeploySudoSession -HostAlias $HostAlias -Request $request -Session $session }
+    }
+}
+
+function Invoke-QuickDeployHistory {
+    param([string]$HostAlias, $Project, [scriptblock]$ApproveDockerSudo, [scriptblock]$SelectRelease,
+        [scriptblock]$ConfirmRollback)
+
+    $request = @{ Action = 'history_projects'; Directory = '/'; Project = 'discovery'; Service = 'web'
+        Token = [guid]::NewGuid().ToString('N'); Recovery = $true }
+    if ($Project) {
+        if ($Project.Project -cnotmatch '\A[a-z0-9][a-z0-9_-]{0,62}\z' -or
+            -not (Test-DeploymentRemotePath $Project.Directory) -or $Project.Directory.Contains(',')) {
+            return [pscustomobject]@{ Status = 'InvalidRemoteOutput' }
+        }
+        $request.Action = 'history_inspect'
+        $request.Directory = $Project.Directory
+        $request.Project = $Project.Project
+    }
+    $ssh = @{ HostAlias = $HostAlias; InteractiveAuthentication = $true }
+    $session = $null
+    try {
+        Initialize-SSHAuthentication -HostAlias $HostAlias
+        $result = Invoke-QuickDeployWorker @ssh -Request $request
+        if ($result.Status -ceq 'PermissionDenied' -and $result.SudoSocket -cmatch '\A[a-f0-9]{64}\z' -and
+            $null -ne $result.Uid -and $ApproveDockerSudo -and (& $ApproveDockerSudo $HostAlias) -eq $true) {
+            $request.SudoSocket = $result.SudoSocket
+            $request.ExpectedUid = $result.Uid
+            $session = Start-QuickDeploySudoSession $HostAlias $request
+            $ssh.InteractiveAuthentication = $false
+            $result = Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $session
+        }
+        if ($result.Status -cne 'OK' -or -not $Project) { return $result }
+        $resumeSudo = [bool]$session
+        if ($resumeSudo) {
+            # The attached SSH process reads console input. Release it before showing the local menu.
+            try { Stop-QuickDeploySudoSession -HostAlias $HostAlias -Request $request -Session $session }
+            finally { $session = $null }
+        }
+        $selected = & $SelectRelease $result
+        if ($selected -ceq 'verify' -and $result.CanVerify) { return [pscustomobject]@{ Status = 'VerifyPending' } }
+        if (-not $selected) { return [pscustomobject]@{ Status = 'OperatorCancelled' } }
+        if ($selected -cnotmatch '\A[a-f0-9]{32}\z' -or
+            -not ($result.Releases | Where-Object { $_.ReleaseId -ceq $selected -and $_.Available -eq $true })) {
+            return [pscustomobject]@{ Status = 'ReleaseMetadataUnavailable' }
+        }
+        $request.ReleaseId = $selected
+        if ($resumeSudo) { $session = Start-QuickDeploySudoSession $HostAlias $request }
+        $plan = Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $session
+        if ($plan.Status -cne 'OK') { return $plan }
+        if ($plan.ReleaseId -cne $selected -or $plan.Review -cnotmatch '\A[a-f0-9]{64}\z') {
+            return [pscustomobject]@{ Status = 'InvalidRemoteOutput' }
+        }
+        $approved = & $ConfirmRollback $plan ([bool]$session)
+        if ($approved -isnot [bool] -or -not $approved) { return [pscustomobject]@{ Status = 'OperatorCancelled' } }
+        if ($session) {
+            $request.Action = 'confirm'
+            $confirmation = Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $session
+            if ($confirmation.Status -cne 'OK') { return $confirmation }
+            if ($confirmation.Approved -isnot [bool] -or -not $confirmation.Approved) {
+                return [pscustomobject]@{ Status = 'OperatorCancelled' }
+            }
+        }
+        $request.Action = 'history_apply'
+        $request.Review = $plan.Review
+        Invoke-QuickDeployWorker @ssh -Request $request -SudoSession $session
+    } finally {
+        if ($session) { Stop-QuickDeploySudoSession -HostAlias $HostAlias -Request $request -Session $session }
+    }
+}
+
 function Get-QuickDeployReason {
     param([string]$Code)
     switch -CaseSensitive ($Code) {
@@ -1246,7 +1530,20 @@ function Get-QuickDeployReason {
         VolumeAttachmentUnverified { 'An expected Docker volume has missing or unexpected container attachments.' }
         VolumeTopologyChanged { 'The requested update changes named volume declarations or service attachments. Use a separately reviewed migration.' }
         StorageStateChanged { 'Mount contents or volume identity changed during verification.' }
-        StorageRecoveryRequired { 'A previous storage apply is unconfirmed. Inspect current Compose, containers, storage and the retained backup before clearing the pending marker.' }
+        StorageRecoveryRequired { 'A previous deployment or recovery is unconfirmed. Open Recover Pending Deployment from Quick Deploy to inspect it.' }
+        DeploymentBusy { 'A remote operation still holds the project lock. Wait for it to finish, then reopen deployment or recovery.' }
+        OperationCompletionUnknown { 'Quick Deploy could not confirm the previous Compose run finished. Open Deployment Management > Rollback Deployment to select a verified release, or inspect the pending operation in Recover Pending Deployment.' }
+        ActiveRelease { 'This release is already active.' }
+        VerificationPending { 'This release is active and verification is pending. Choose Verify Current Deployment to run the saved checks.' }
+        ReleaseMetadataUnavailable { 'Verified release metadata is missing or incomplete. Inspect the retained backup and recovery records.' }
+        PreviousReleaseUnhealthy { 'The active release failed a health check. You can deploy this fix after confirmation. Quick Deploy will keep its backup and will have no verified automatic rollback target for this run.' }
+        PreviousReleaseUnverified { 'The earlier operation finished and the active configuration and images match its plan. Quick Deploy will keep a backup and will have no verified automatic rollback target for this run. To verify the active release first, open Rollback Deployment.' }
+        RollbackNotReady { 'This update is blocked because automatic rollback is unavailable. Resolve the rollback blocker or explicitly select manual recovery for a new run.' }
+        RecoveryEvidenceUnavailable { 'Trusted recovery records are unavailable for this pending deployment. Verify the retained backup and provide its ID if available.' }
+        RecoveryReferenceMismatch { 'The selected known-good Compose configuration or bind content differs from the running deployment.' }
+        PendingBackupAmbiguous { 'Multiple backups match the active Compose file. Enter the backup ID from the earlier Quick Deploy run.' }
+        PendingReviewChanged { 'The pending deployment changed after review. Open recovery again to verify its current state.' }
+        RecoveryAlreadyAttempted { 'A restore was already attempted and the running release could not be verified. Inspect the current state and retained backup before any further changes.' }
         DockerHealthFailed { 'The container did not report healthy within the verification window.' }
         DockerHealthRequired { 'The selected service needs a configured Docker health check when HTTP verification is omitted.' }
         UnsupportedPortBinding { 'Use distinct fixed IPv4 TCP ports and select a published port for HTTP verification.' }
@@ -1281,9 +1578,9 @@ function Get-QuickDeployReason {
         ProjectConflict { 'Existing project resources or deployment files could not be attributed to the intended project and service.' }
         ConfigHashUnverified { 'Installed Compose did not return a verifiable service configuration hash.' }
         PreviousComposeUnverified { 'The existing Compose file is unreadable, invalid, or outside the supported Quick Deploy format.' }
-        RunningConfigHashMismatch { 'The effective Compose file and the running service configuration hash do not match.' }
+        RunningConfigHashMismatch { 'The effective Compose file and the running service configuration hash do not match. Inspect the current project and the retained operation journal before retrying.' }
         ServiceNotRunning { 'The expected project service is stopped or absent. Verify its state and bring the existing service back up before retrying the update.' }
-        RunningImageMismatch { 'The running service image identity or reference does not match the expected deployment.' }
+        RunningImageMismatch { 'The running service image identity or reference does not match the expected deployment. Compare the container image ID with the release and pending records before retrying.' }
         RunningConfigurationMismatch { 'The running service binding, network or mounts do not match the supported model.' }
         UnsafeDeploymentDirectory { 'Use a deploy-user-owned directory with safe ancestors and no symbolic links.' }
         UpdateAddressChanged { 'An update that reuses the previous published port must keep its IPv4 address. Use a free port for a different binding.' }
@@ -1294,7 +1591,18 @@ function Get-QuickDeployReason {
         PortConflict { 'The approved TCP port became occupied after preflight.' }
         PortUnverified { 'The approved TCP port could not be rechecked immediately before publication.' }
         PreviousStateChanged { 'The verified active file or running project changed after approval.' }
-        BackupContentMismatch { 'The published backup does not contain the approved previous Compose bytes.' }
+        BackupContentMismatch { 'The required backup is missing, unsafe, or has different Compose or bind content. Inspect it in Backup Management before retrying.' }
+        BackupCreationFailed { 'The current deployment backup could not be written. Check backup-store permissions and available disk space before retrying.' }
+        FirstDeployment { 'First deployment. No previous release is available to restore.' }
+        OperatorSelectedManualRecovery { 'This run authorizes manual recovery only. A failed update can leave the new release running until you recover it.' }
+        PreviousChecksUnavailable { 'Automatic rollback requires verification criteria recorded by a successful Quick Deploy of the current release.' }
+        PreviousChecksFailed { 'The previous release failed its recorded checks before apply. Review Quick Deploy again for the current state and approve the updated plan.' }
+        PreviousImageUnavailable { 'A required exact image ID is unavailable. Restore that image on the target daemon or choose another eligible release.' }
+        RecoveryTopologyChanged { 'The releases have different services or storage topology. Inspect the topology and backup before manual recovery.' }
+        PersistentDataCompatibilityUnverified { 'A writable persistent mount or recorded migration boundary prevents safe rollback. Establish data compatibility before manual recovery.' }
+        RecoveryStateAmbiguous { 'The active configuration, images, or mounts could not be verified. Inspect the current Docker project and retained journal in Recover Pending Deployment.' }
+        HttpHealthFailed { 'A required loopback health endpoint did not return HTTP 2xx.' }
+        HttpVersionFailed { 'A required version probe failed or its response did not match.' }
         ComposeUpFailed { 'Compose up returned an error after the active file was published.' }
         ComposeUnconfirmed { 'Compose up did not confirm completion after the active file was published.' }
         TransportUnverified { 'OpenSSH did not return a verified Quick Deploy result.' }

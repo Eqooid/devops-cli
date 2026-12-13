@@ -17,14 +17,17 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 
 
 MAX_FILE = 65536
+MAX_RECOVERY_RECORD = 1024 * 1024
 MAX_BIND_BYTES = 128 * 1024 * 1024
 MAX_BIND_ENTRIES = 4096
 IMAGE_ID = r"sha256:[0-9a-f]{64}"
 IMAGE_REF = r"[A-Za-z0-9_./:\[\]-]{1,384}(?:@sha256:[0-9a-f]{64})?"
 SUDO_ERRORS = ('SudoFailed', 'SudoAuthenticationRequired', 'SudoCommandFailed', 'DaemonIdentityUnverified')
+HEALTH_FAILURES = ('DockerHealthFailed', 'HttpHealthFailed')
 
 
 class Rejected(Exception):
@@ -340,6 +343,7 @@ class Deployment:
         self.stage = self.directory / ('.devops-quick-' + request['Token'])
         self.staged = self.stage / 'compose.yaml'
         self.pending = self.directory / '.devops-quick-storage-pending'
+        self.release = self.directory / '.devops-quick-release.json'
         self.project = request['Project']
         self.service = request['Service']
         self.network = self.project + '_default'
@@ -352,6 +356,9 @@ class Deployment:
             self.env['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
         self.env.update(LC_ALL='C', COMPOSE_DISABLE_ENV_FILE='1')
         self.published = False
+        self.locked = False
+        self.runtime_model = None
+        self.retained_pins = {}
         self.ordinary_access = 'UNVERIFIED'
         self.sudo_access = 'UNVERIFIED'
 
@@ -401,8 +408,8 @@ class Deployment:
                 if re.search(r'(?m)^sudo: (?:unable to execute|error executing)', diagnostic):
                     raise Rejected('SudoCommandFailed')
                 raise Rejected('SudoFailed')
-            if code != 'ComposeUpFailed' and docker_diagnostics.DAEMON_CONNECTION_ERROR.search(diagnostic):
-                raise Rejected('DaemonConnectionFailed')
+            if docker_diagnostics.DAEMON_CONNECTION_ERROR.search(diagnostic):
+                raise Rejected('ComposeUnconfirmed' if code == 'ComposeUpFailed' else 'DaemonConnectionFailed')
             if code == 'ImageLookupFailed':
                 if re.search(r'permission denied|access denied|authorization denied|forbidden|unauthorized', diagnostic):
                     raise Rejected('ImageAccessDenied')
@@ -424,12 +431,64 @@ class Deployment:
                         raise Rejected(reason)
         if result.returncode in (124, 137, -9, -15):
             raise Rejected({'ComposeUpFailed': 'ComposeUnconfirmed', 'ImageBuildFailed': 'BuildTimedOut'}.get(code, 'TimedOut'))
+        if code == 'ComposeUpFailed' and (result.returncode < 0 or result.returncode >= 125):
+            raise Rejected('ComposeUnconfirmed')
         require(result.returncode == 0, code)
         return result.stdout
 
     def compose(self, source, *args, **options):
-        return self.docker('compose', '--env-file', '/dev/null', '--project-directory', str(self.directory),
-                           '--project-name', self.project, '--file', str(source), *args, **options)
+        command = ('compose', '--env-file', '/dev/null', '--project-directory', str(self.directory),
+                   '--project-name', self.project, '--file', str(source), *args)
+        journal = self.stage / 'pending.json'
+        if options.get('code') != 'ComposeUpFailed' or not journal.exists():
+            return self.docker(*command, **options)
+        receipt = self.stage / 'compose-operation'
+        self.atomic_bytes(receipt, b'unknown')
+
+        def run():
+            try:
+                self.docker(*command, **options)
+                status = 'OK'
+            except Rejected as failure:
+                status = str(failure)
+            if status in ('OK', 'ComposeUpFailed', 'SudoAuthenticationRequired', 'SudoCommandFailed'):
+                self.atomic_bytes(receipt, b'finished')
+            return status
+
+        if self.sudo_socket:
+            # Keep sudo a direct child of the authenticated terminal worker.
+            previous_handler = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            try:
+                status = run()
+            finally:
+                signal.signal(signal.SIGHUP, previous_handler)
+        else:
+            # The supervisor inherits both project locks and outlives SSH and the caller's timeout.
+            read_fd, write_fd = os.pipe()
+            try:
+                pid = os.fork()
+            except OSError:
+                os.close(read_fd)
+                os.close(write_fd)
+                raise
+            if pid == 0:
+                try:
+                    os.close(read_fd)
+                    os.setsid()
+                    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+                    null = os.open(os.devnull, os.O_RDWR)
+                    for fd in (0, 1, 2):
+                        os.dup2(null, fd)
+                    os.close(null)
+                    os.write(write_fd, run().encode('ascii'))
+                finally:
+                    os._exit(0)
+            os.close(write_fd)
+            with os.fdopen(read_fd, 'rb') as stream:
+                status = stream.read(128).decode('ascii') or 'ComposeUnconfirmed'
+            os.waitpid(pid, 0)
+        require(status == 'OK', status)
+        return b''
 
     def config(self, data, image=None):
         validate_source(data)
@@ -443,14 +502,14 @@ class Deployment:
         model['FileHash'] = digest(data)
         return model
 
-    def file_bytes(self, path):
+    def file_bytes(self, path, limit=MAX_FILE):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as stream:
             meta = os.fstat(stream.fileno())
             require(stat.S_ISREG(meta.st_mode) and meta.st_uid == self.uid and not meta.st_mode & 0o022,
                     'UnsafeComposeFile')
-            data = stream.read(MAX_FILE + 1)
-            require(len(data) <= MAX_FILE, 'InvalidCompose')
+            data = stream.read(limit + 1)
+            require(len(data) <= limit, 'InvalidCompose')
             return data
 
     def directory_checks(self):
@@ -466,21 +525,32 @@ class Deployment:
                 require(meta.st_uid == self.uid, 'UnsafeDeploymentDirectory')
 
     @contextlib.contextmanager
-    def lock(self):
+    def lock(self, project_only=False):
         import fcntl
 
-        self.directory_checks()
-        fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        if self.locked:
+            yield
+            return
+        fd = None
+        if not project_only:
+            self.directory_checks()
+            fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as guard:
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if fd is not None:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     guard.bind('\0devops-quick-' + self.project)
                 except OSError:
                     raise Rejected('DeploymentBusy')
-                yield
+                self.locked = True
+                try:
+                    yield
+                finally:
+                    self.locked = False
         finally:
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)
 
     def identity(self):
         daemon = self.docker('info', '--format', '{{.ID}}').decode('ascii').strip()
@@ -559,7 +629,7 @@ class Deployment:
             raise Rejected('ServiceRemovalBlocked', [old_name])
         return container
 
-    def running(self, container, model, image_id=None):
+    def running(self, container, model, image_id=None, allow_stopped=False, match_release=True):
         require(container is not None, 'ServiceNotRunning')
         labels = container['Config']['Labels']
         expected = {'project': self.project, 'service': model.get('Service', self.service), 'oneoff': 'False',
@@ -573,14 +643,18 @@ class Deployment:
         state = container.get('State')
         status = state.get('Status') if isinstance(state, dict) else None
         require(status in ('created', 'restarting', 'running', 'removing', 'paused', 'exited', 'dead'), 'InvalidDockerOutput')
-        require(status == 'running', 'ServiceNotRunning')
-        require(labels.get('com.docker.compose.config-hash') == model['ServiceHash'], 'RunningConfigHashMismatch')
+        require(status == 'running' or (allow_stopped and status in ('exited', 'created', 'dead', 'restarting')),
+                'ServiceNotRunning')
+        if match_release:
+            require(labels.get('com.docker.compose.config-hash') == model['ServiceHash'], 'RunningConfigHashMismatch')
         actual = container['Image']
-        require(re.fullmatch(IMAGE_ID, actual) and (image_id is None or actual == image_id) and
-                container['Config']['Image'] == model['Image'], 'RunningImageMismatch')
+        require(re.fullmatch(IMAGE_ID, actual) and (not match_release or
+                ((image_id is None or actual == image_id) and container['Config']['Image'] == model['Image'])),
+                'RunningImageMismatch')
         net = container['NetworkSettings']
         allowed = set()
-        observed = {(key, item['HostIp'], item['HostPort']) for key, entries in net['Ports'].items() for item in entries or []}
+        ports = net['Ports'] if status == 'running' else container['HostConfig']['PortBindings']
+        observed = {(key, item['HostIp'], item['HostPort']) for key, entries in (ports or {}).items() for item in entries or []}
         for binding in model.get('Bindings', [model]):
             key = f"{binding['ContainerPort']}/tcp"
             expected = (key, binding['HostIP'], str(binding['Port']))
@@ -588,18 +662,27 @@ class Deployment:
             allowed.add(expected)
             if binding['HostIP'] == '0.0.0.0':
                 allowed.add((key, '::', str(binding['Port'])))
+        require(observed <= allowed and set(net['Networks']) == {self.network}, 'RunningConfigurationMismatch')
+        self.check_mounts(container, model)
+        result = dict(Container=container['Id'], StartedAt=container['State']['StartedAt'], ImageId=actual)
+        if status != 'running':
+            result['State'] = status
+        return result
+
+    def check_mounts(self, container, model):
         expected_mounts = {(mount['Type'], str(self.directory / mount['Source']) if mount['Type'] == 'bind' else mount['Source'],
                             mount['Target'], not mount['ReadOnly']) for mount in model.get('Mounts', [])}
         actual_mounts = {(mount['Type'], mount.get('Name') if mount['Type'] == 'volume' else mount.get('Source'),
                           mount['Destination'], mount['RW']) for mount in container['Mounts']}
-        require(observed <= allowed and set(net['Networks']) == {self.network} and
-                actual_mounts == expected_mounts and len(container['Mounts']) == len(expected_mounts),
+        require(actual_mounts == expected_mounts and len(container['Mounts']) == len(expected_mounts),
                 'RunningConfigurationMismatch')
-        return dict(Container=container['Id'], StartedAt=container['State']['StartedAt'], ImageId=actual)
 
-    def snapshot(self, ignore_stage=False):
+    def snapshot(self, ignore_stage=False, allow_pending=False, rollback=False, rollback_journal=None):
         self.directory_checks()
-        require(not os.path.lexists(self.pending), 'StorageRecoveryRequired')
+        pending = None
+        if not allow_pending and os.path.lexists(self.pending):
+            require(self.request.get('Recovery') and self.locked, 'StorageRecoveryRequired')
+            pending = self.finished_operation()
         entries = set(self.directory.iterdir()) if self.directory.exists() else set()
         if ignore_stage:
             entries.discard(self.stage)
@@ -612,6 +695,12 @@ class Deployment:
         networks = self.docker('network', 'ls', '--format', '{{.Name}}').decode().splitlines()
         project_networks = self.docker('network', 'ls', '--filter', 'label=com.docker.compose.project=' + self.project,
                                        '--format', '{{.Name}}').decode().splitlines()
+        if self.request.get('Recovery') and self.locked and container is None and not pending:
+            for entry in list(entries):
+                if re.fullmatch(r'\.devops-quick-[a-f0-9]{32}', entry.name):
+                    meta = entry.lstat()
+                    if stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and stat.S_IMODE(meta.st_mode) == 0o700:
+                        entries.discard(entry)
         if not entries and container is None:
             require(self.network not in networks and not project_networks, 'ProjectConflict')
             require(not labelled, 'UnexpectedVolume')
@@ -624,7 +713,8 @@ class Deployment:
         require(network_labels and network_labels.get('com.docker.compose.project') == self.project and
                 network_labels.get('com.docker.compose.network') == 'default', 'ProjectConflict')
         try:
-            model = self.config(self.file_bytes(self.active))
+            data = self.file_bytes(self.active)
+            model = self.config(data)
         except Rejected as failure:
             if self.request.get('ProjectServices') or str(failure) in (*SUDO_ERRORS, 'DaemonConnectionFailed', 'TimedOut'):
                 raise
@@ -634,11 +724,117 @@ class Deployment:
         state = dict(Type='Update', Model=model)
         if project_mode:
             state.update(self.storage_snapshot(model, container, labelled))
-        state['Runtime'] = self.running(container, model)
+        runtime_model = model
+        if self.request.get('Recovery') and os.path.lexists(self.release):
+            record = json.loads(self.file_bytes(self.release, MAX_RECOVERY_RECORD))
+            if (record['FileHash'] == model['FileHash'] and record['Project'] == self.project and
+                    record['Directory'] == str(self.directory)):
+                state['Release'] = record
+                if record['Pins']:
+                    runtime_model = self.pinned_config(data, model, record['Pins'])[1]
+        try:
+            if pending or rollback_journal:
+                self.inspect_finished_state(pending or rollback_journal, data, state, container,
+                                            check_previous_backup=not rollback_journal)
+                state.pop('Release', None)
+            elif self.request.get('Recovery') and state.get('Release'):
+                record = state['Release']
+                require(record['Identity'] == self.identity(), 'TargetIdentityChanged')
+                state['Runtime'] = self.running(container, runtime_model, allow_stopped=True)
+                require(all(self.service_runtime(state, name)['ImageId'] == image for name, image in record['Images'].items()),
+                        'RunningImageMismatch')
+            else:
+                state['Runtime'] = self.running(container, runtime_model, allow_stopped=rollback)
+        except Rejected as failure:
+            if not rollback or str(failure) not in ('RunningConfigHashMismatch', 'RunningImageMismatch',
+                                                    'RecoveryStateAmbiguous', 'BindStateChanged'):
+                raise
+            # A partially applied config can still identify the project's containers, ports, and mounts.
+            state['Runtime'] = self.running(container, model, allow_stopped=True, match_release=False)
+            state.pop('Release', None)
+            if rollback_journal:
+                state['Compatibility'] = rollback_journal.get('Compatibility') or rollback_journal['Token']
         return state
 
-    def inspect(self, data):
-        self.directory_checks()
+    def inspect_finished_state(self, pending, data, state, containers, check_previous_backup=True):
+        approved = pending['Approved']
+        require(approved['Identity'] == self.identity(), 'TargetIdentityChanged')
+        previous, target = approved['Previous'], approved['Model']
+        old = previous.get('Model', {})
+        project_mode = bool(self.request.get('ProjectServices'))
+        if check_previous_backup and previous['Type'] == 'Update':
+            backup = type(self)(dict(self.request, BackupId=pending['Inputs']['BackupId']))
+            folder, archived = backup.verified_archive(previous)
+            backup.verify_archive_manifest(folder, archived)
+            if project_mode:
+                backup.verify_bind_backup(target, previous)
+
+        model = state['Model']
+
+        def inspect_runtime(pins, images):
+            runtime_model = self.pinned_config(data, model, pins)[1]
+            runtime = self.running(containers, runtime_model, allow_stopped=True)
+            observed = runtime if project_mode else {self.service: runtime}
+            require({name: row['ImageId'] for name, row in observed.items()} == images, 'RunningImageMismatch')
+            return runtime
+
+        state['Pending'] = pending['Token']
+        if model['FileHash'] == target['FileHash']:
+            try:
+                pins = pending['Pins']
+                images = {row['Service']: row['ImageId'] for row in self.service_rows(target)}
+                runtime = inspect_runtime(pins, images)
+                if project_mode:
+                    self.verify_storage(target, previous, containers)
+                state.update(Runtime=runtime, Pins=pins, ActiveReleaseId=pending.get('Selected', pending['Token']),
+                             Compatibility=pending.get('Compatibility') or pending['Token'])
+                return
+            except Rejected as failure:
+                # A reused tag or a bind-only change can leave both releases with the same Compose checksum.
+                if model['FileHash'] != old.get('FileHash') or str(failure) not in (
+                        'RunningConfigHashMismatch', 'RunningImageMismatch', 'BindStateChanged'):
+                    raise
+        require(model['FileHash'] == old.get('FileHash'), 'RecoveryStateAmbiguous')
+        record = previous.get('Release', {})
+        pins = previous.get('Pins', record.get('Pins', {}))
+        images = {row['Service']: self.service_runtime(previous, row['Service'])['ImageId']
+                  for row in self.service_rows(old)}
+        stage = self.directory / ('.devops-quick-' + pending['Token'])
+        if not pending.get('Selected') and (stage / 'recovery-attempt').exists():
+            pins = dict(pins, **{name: images[name] for name in self.affected_services(previous, target)})
+        runtime = inspect_runtime(pins, images)
+        self.recovery_storage(previous, {}, containers, restored=True)
+        active_id = self.release_id(record) if record else previous.get('ActiveReleaseId')
+        state.update(Runtime=runtime, Pins=pins, ActiveReleaseId=active_id,
+                     Compatibility=pending.get('Compatibility') or pending['Token'])
+
+    def pending_journal(self):
+        marker = self.file_bytes(self.pending)
+        require(re.fullmatch(rb'[a-f0-9]{32}', marker), 'RecoveryEvidenceUnavailable')
+        token = marker.decode('ascii')
+        stage = self.directory / ('.devops-quick-' + token)
+        meta = stage.lstat() if stage.exists() else None
+        require(meta and stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and
+                stat.S_IMODE(meta.st_mode) == 0o700, 'OperationCompletionUnknown')
+        try:
+            journal = json.loads(self.file_bytes(stage / 'pending.json', MAX_RECOVERY_RECORD))
+            require(journal['Token'] == token and journal['Tracked'] is True, 'OperationCompletionUnknown')
+        except (Rejected, OSError, KeyError, ValueError, TypeError):
+            raise Rejected('OperationCompletionUnknown') from None
+        return journal
+
+    def finished_operation(self, journal=None):
+        journal = journal or self.pending_journal()
+        receipt = self.directory / ('.devops-quick-' + journal['Token']) / 'compose-operation'
+        try:
+            require(self.file_bytes(receipt) in (b'not-started', b'finished'), 'OperationCompletionUnknown')
+        except (Rejected, OSError):
+            raise Rejected('OperationCompletionUnknown') from None
+        return journal
+
+    def inspect_access(self, check_directory=True):
+        if check_directory:
+            self.directory_checks()
         if self.sudo_socket:
             require(self.request['ExpectedUid'] == self.uid, 'DeployUserChanged')
             self.docker('compose', 'version', code='ComposeMissing')
@@ -651,7 +847,25 @@ class Deployment:
         identity = self.identity()
         if self.sudo_socket:
             self.sudo_access = 'VERIFIED'
-        previous = self.snapshot()
+        return identity
+
+    def inspect(self, data):
+        identity = self.inspect_access()
+        if self.request.get('VerifyPendingRelease'):
+            return self.verify_pending_release(data, identity)
+        with self.lock(project_only=not self.directory.exists()):
+            previous = self.snapshot()
+            if previous['Type'] == 'Update' and self.request.get('Recovery') and previous.get('Release'):
+                record = previous['Release']
+                if record['Identity'] == identity:
+                    try:
+                        data_on_host = self.file_bytes(self.active)
+                        runtime = self.pinned_config(data_on_host, previous['Model'], record['Pins'])[1]
+                        self.verify_release(runtime, previous, record['Checks'])
+                    except Rejected as failure:
+                        if str(failure) not in (*HEALTH_FAILURES, 'ServiceNotRunning'):
+                            raise
+                        previous['NeedsFix'] = True
         _, model = self.release_config(data, previous)
         self.check_container_names(previous, model)
         if self.request.get('ProjectServices'):
@@ -660,7 +874,7 @@ class Deployment:
             self.resolve_images(model, allow_missing=True)
             require(self.identity() == identity, 'TargetIdentityChanged')
             primary = next(row for row in model['Services'] if row['Service'] == self.service)
-            return dict(Identity=identity, Model=model, Previous=previous, ImageStatus=primary['ImageStatus'])
+            return self.inspection(identity, model, previous, primary['ImageStatus'])
         if previous['Type'] == 'Update':
             addresses = {b['Port']: b['HostIP'] for b in previous['Model']['Bindings']}
             require(all(addresses.get(b['Port'], b['HostIP']) == b['HostIP'] for b in model['Bindings']),
@@ -674,7 +888,58 @@ class Deployment:
                 raise
             image_status = str(failure)
         require(self.identity() == identity, 'TargetIdentityChanged')
-        return dict(Identity=identity, Model=model, Previous=previous, ImageStatus=image_status)
+        return self.inspection(identity, model, previous, image_status)
+
+    def verify_pending_release(self, data, identity):
+        with self.lock():
+            marker = self.file_bytes(self.pending) if os.path.lexists(self.pending) else None
+            require(marker is None or re.fullmatch(rb'[a-f0-9]{32}', marker), 'RecoveryEvidenceUnavailable')
+            tracked = self.request.get('Recovery')
+            current = self.snapshot(allow_pending=not tracked)
+            require(current['Type'] == 'Update', 'PreviousComposeUnverified')
+            require(not current['Model'].get('Volumes'), 'PersistentDataCompatibilityUnverified')
+            model = self.config(data, self.request['Image'])
+            require(model['ModelHash'] == current['Model']['ModelHash'], 'RecoveryReferenceMismatch')
+            if self.request.get('ProjectServices'):
+                self.plan_storage(current, model)
+                require(all(entry['Action'] == 'Reuse' for entry in model.get('BindPlan', {}).values()),
+                        'RecoveryReferenceMismatch')
+                self.resolve_images(model, allow_missing=False)
+            else:
+                model['ImageId'] = self.local_image(model['Image'])
+            images = {row['Service']: row['ImageId'] for row in self.service_rows(model)}
+            checks = self.current_checks(model)
+            require(all(self.service_runtime(current, name)['ImageId'] == image for name, image in images.items()),
+                    'RunningImageMismatch')
+            pins = current.get('Pins', current.get('Release', {}).get('Pins', {}))
+            runtime_model = self.pinned_config(self.file_bytes(self.active), current['Model'], pins)[1]
+            verified = self.verify_release(runtime_model, current, checks)
+            latest_marker = self.file_bytes(self.pending) if os.path.lexists(self.pending) else None
+            require(self.identity() == identity and self.snapshot(allow_pending=not tracked) == current and
+                    latest_marker == marker, 'RecoveryStateAmbiguous')
+            review = digest(serialized([marker.decode('ascii') if marker else None, identity, current, checks, images]))
+            if self.request.get('PendingReview') is not None:
+                require(review == self.request['PendingReview'], 'PendingReviewChanged')
+                self.published = True
+                for name, item in verified.items():
+                    if item['DockerHealth'] == 'healthy':
+                        checks[name]['DockerHealthRequired'] = True
+                if tracked:
+                    compatibility = current.get('Compatibility', current.get('Release', {}).get('Compatibility', 'initial'))
+                    self.publish_verified(current, identity, checks, images, pins, compatibility)
+                else:
+                    self.record_release(current['Model'], identity, checks, images, pins)
+                if marker is not None:
+                    self.pending.unlink()
+            return dict(PendingReview=review, HadPendingMarker=marker is not None, ComposeSHA256=current['Model']['FileHash'],
+                        Services=[dict(Service=name, **item) for name, item in verified.items()])
+
+    def inspection(self, identity, model, previous, image_status):
+        result = dict(Identity=identity, Model=model, Previous=previous, ImageStatus=image_status)
+        if self.request.get('Recovery'):
+            result['Rollback'] = self.rollback_plan(identity, previous, model)
+            previous.pop('NeedsFix', None)
+        return result
 
     def check_container_names(self, previous, model):
         prior_model = previous.get('Model', {})
@@ -847,7 +1112,8 @@ class Deployment:
         approved = self.request['Approved']
         require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
         try:
-            same = self.snapshot(ignore_stage) == approved['Previous']
+            with self.lock(project_only=not self.directory.exists()):
+                same = self.snapshot(ignore_stage) == approved['Previous']
         except Rejected as failure:
             if str(failure) in (*SUDO_ERRORS, 'DockerStateUnavailable', 'DaemonConnectionFailed', 'TimedOut'):
                 raise
@@ -865,8 +1131,44 @@ class Deployment:
             self.stage.mkdir(mode=0o700)
         return {}
 
+    def verified_archive(self, previous):
+        backup_id = self.request.get('BackupId')
+        require(isinstance(backup_id, str) and backup_id, 'BackupContentMismatch')
+        backup = Path(self.env['HOME']) / '.devops-cli-backups' / backup_id
+        payload = backup / 'archive' / 'files' / self.active.relative_to(self.active.anchor)
+        try:
+            if self.request.get('Recovery'):
+                require(re.fullmatch('[a-f0-9]{32}', backup_id), 'BackupContentMismatch')
+                home = backup.parent.parent
+                for path in reversed([p for p in payload.parents if p == home or home in p.parents]):
+                    meta = path.lstat()
+                    require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and not meta.st_mode & 0o022,
+                            'BackupContentMismatch')
+            data = self.file_bytes(payload)
+            require(digest(data) == previous['Model']['FileHash'], 'BackupContentMismatch')
+        except (OSError, Rejected):
+            raise Rejected('BackupContentMismatch') from None
+        return backup, data
+
+    def verify_archive_manifest(self, folder, data, manifest_hash=None):
+        try:
+            manifest = self.file_bytes(folder / 'archive' / 'manifest.tsv')
+            if manifest_hash:
+                require(digest(manifest) == manifest_hash, 'BackupContentMismatch')
+                return
+            header, *rows = manifest.decode().splitlines()
+            fields = header.split('\t')
+            require(len(fields) == 5 and fields[:3] == ['DEVOPS_BACKUP', '1', self.request['BackupId']] and
+                    rows == [f"{len(data)}\t{digest(data)}\t{self.active}\tfiles{self.active}"], 'BackupContentMismatch')
+        except (OSError, ValueError):
+            raise Rejected('BackupContentMismatch') from None
+
     def apply(self):
         approved = self.request['Approved']
+        previous = approved['Previous']
+        if self.request.get('Recovery') and previous['Type'] == 'Update':
+            require(approved['Rollback']['Status'] in ('READY', 'FIX ONLY') or self.request.get('ManualRecovery') is True,
+                    'RollbackNotReady')
         with self.lock():
             self.check_previous(ignore_stage=True)
             has_binds = bool(self.request.get('BindInputs'))
@@ -874,15 +1176,8 @@ class Deployment:
                 stage = self.stage.lstat()
                 require(stat.S_ISDIR(stage.st_mode) and stage.st_uid == self.uid and
                         stat.S_IMODE(stage.st_mode) == 0o700, 'StagedBindMismatch' if has_binds else 'StagedFileUnavailable')
-            previous = approved['Previous']
             if previous['Type'] == 'Update':
-                archive = Path(self.env['HOME']) / '.devops-cli-backups' / self.request['BackupId'] / 'archive' / 'files'
-                payload = archive / self.active.relative_to(self.active.anchor)
-                try:
-                    matches = digest(self.file_bytes(payload)) == previous['Model']['FileHash']
-                except (OSError, Rejected):
-                    matches = False
-                require(matches, 'BackupContentMismatch')
+                self.verified_archive(previous)
             try:
                 incoming = self.file_bytes(self.staged)
             except (OSError, Rejected):
@@ -890,8 +1185,11 @@ class Deployment:
             require(digest(incoming) == approved['Model'].get('InputHash', approved['Model']['FileHash']), 'StagedContentMismatch')
             data, model = self.release_config(incoming, previous)
             self.check_container_names(previous, model)
-            old = previous.get('Model', {})
-            old_ports = {b['Port'] for b in old.get('Bindings', [old])} if old else set()
+            old = previous.get('Model')
+            old_ports = {binding['Port'] for row in self.service_rows(old)
+                         if not previous.get('Runtime') or
+                         not self.service_runtime(previous, row.get('Service', self.service)).get('State')
+                         for binding in row.get('Bindings', [row])} if old else set()
             for binding in model.get('Bindings', [model]):
                 if binding['Port'] not in old_ports:
                     self.check_free_port(binding['Port'])
@@ -913,13 +1211,46 @@ class Deployment:
                         os.replace(staged.name, self.staged)
                     finally:
                         Path(staged.name).unlink(missing_ok=True)
+            replacements = []
             if model.get('BindPlan') or model.get('Volumes'):
                 replacements = self.prepare_storage(model, previous)
                 self.check_previous(ignore_stage=True)
                 self.plan_storage(previous, model)
                 require(model.get('BindPlan') == approved['Model'].get('BindPlan'), 'BindStateChanged')
-                with self.pending.open('x', encoding='ascii') as marker:
-                    marker.write(self.request['Token'])
+            apply_data = data
+            if self.request.get('Recovery') and previous['Type'] == 'Update':
+                changed_services = self.affected_services(previous, model)
+                old_pins = previous.get('Pins', previous.get('Release', {}).get('Pins', {}))
+                self.retained_pins = {name: pin for name, pin in old_pins.items()
+                                      if name not in changed_services}
+                if self.retained_pins:
+                    apply_data, self.runtime_model = self.pinned_config(data, model, self.retained_pins)
+                self.prepare_recovery(approved)
+                self.check_previous(ignore_stage=True)
+                self.verified_archive(previous)
+                if self.request.get('ProjectServices'):
+                    self.verify_bind_backup(model, previous)
+                    self.resolve_images(model, allow_missing=False)
+                else:
+                    model['ImageId'] = self.local_image(model['Image'])
+                require(model == approved['Model'], 'EffectivePlanChanged')
+            if self.request.get('Recovery') or model.get('BindPlan') or model.get('Volumes'):
+                if self.request.get('Recovery'):
+                    fields = ('Service', 'BackupId', 'ProjectServices', 'HealthPath', 'VersionPath', 'VersionHash')
+                    self.register_project(approved['Identity'])
+                    evidence = dict(Approved=approved, Pins=self.retained_pins, Token=self.request['Token'], Tracked=True,
+                                    Compatibility=self.compatibility(approved),
+                                    Inputs={key: self.request[key] for key in fields if key in self.request})
+                    journal = serialized(evidence)
+                    require(len(journal) <= MAX_RECOVERY_RECORD, 'RecoveryEvidenceUnavailable')
+                    self.atomic_bytes(self.stage / 'pending.json', journal)
+                    self.atomic_bytes(self.stage / 'compose-operation', b'not-started')
+                if previous.get('Pending'):
+                    require(self.file_bytes(self.pending) == previous['Pending'].encode('ascii'), 'PreviousStateChanged')
+                else:
+                    require(not os.path.lexists(self.pending), 'PreviousStateChanged')
+                self.atomic_bytes(self.pending, self.request['Token'].encode('ascii'))
+            if replacements:
                 self.published = True
                 self.promote_binds(replacements)
             if previous['Type'] == 'First':
@@ -928,7 +1259,7 @@ class Deployment:
                 os.replace(self.staged, self.active)
             self.published = True
             # Feed the validated snapshot to privileged Compose so it cannot reopen a deploy-user-owned YAML file.
-            source, options = ('-', {'data': data}) if self.sudo_socket else (self.active, {})
+            source, options = ('-', {'data': apply_data}) if self.sudo_socket or self.retained_pins else (self.active, {})
             args = ('--no-build', '--pull', 'never') if self.request.get('ProjectServices') else (
                 '--no-deps', '--no-build', '--pull', 'never', self.service)
             if model.get('BindPlan'):
@@ -938,6 +1269,998 @@ class Deployment:
                                  seconds=90, code='ComposeUpFailed', **options)
             self.compose(source, 'up', '--detach', *args, seconds=90, code='ComposeUpFailed', **options)
         return {}
+
+    def service_rows(self, model):
+        return model.get('Services', [dict(model, Service=self.service)])
+
+    def service_runtime(self, previous, name):
+        runtime = previous['Runtime']
+        return runtime[name] if self.request.get('ProjectServices') else runtime
+
+    def affected_services(self, previous, model):
+        old = {row['Service']: row for row in self.service_rows(previous['Model'])}
+        replaced = {source for source, entry in model.get('BindPlan', {}).items() if entry['Action'] == 'Replace'}
+        names = []
+        for row in self.service_rows(model):
+            name = row['Service']
+            if (name not in old or row['ServiceHash'] != old[name]['ServiceHash'] or
+                    row.get('ConfigDigest') != old[name].get('ConfigDigest') or
+                    self.service_runtime(previous, name).get('State') or
+                    row.get('ImageId') != self.service_runtime(previous, name)['ImageId'] or
+                    any(m['Type'] == 'bind' and m['Source'] in replaced for m in (*row.get('Mounts', []),
+                                                                               *old[name].get('Mounts', [])))):
+                names.append(name)
+        return names
+
+    def check_recovery_images(self, previous, names):
+        for row in self.service_rows(previous['Model']):
+            name = row['Service']
+            if name in names:
+                expected = self.service_runtime(previous, name)['ImageId']
+                covered = {m['Target'] for m in row.get('Mounts', []) if m['Type'] == 'volume'}
+                try:
+                    require(self.local_image(expected, covered) == expected, 'PreviousImageUnavailable')
+                except Rejected as failure:
+                    if str(failure) in ('ImageUnavailable', 'ImageDeclaresVolumes', 'PreviousImageUnavailable'):
+                        raise Rejected('PreviousImageUnavailable', [name]) from None
+                    raise
+
+    def rollback_plan(self, identity, previous, model):
+        if previous['Type'] != 'Update':
+            return dict(Status='SKIPPED', Blocker='FirstDeployment', Services=[])
+        names = self.affected_services(previous, model)
+        old = previous['Model']
+        record = previous.get('Release')
+        blocker = None
+        if self.request.get('ManualRecovery'):
+            blocker = 'OperatorSelectedManualRecovery'
+        elif ({row['Service'] for row in self.service_rows(old)} != {row['Service'] for row in self.service_rows(model)} or
+              any(entry['Action'] == 'Create' for entry in model.get('BindPlan', {}).values())):
+            blocker = 'RecoveryTopologyChanged'
+        elif any(m['Type'] == 'volume' and not m['ReadOnly'] for candidate in (old, model)
+                 for row in self.service_rows(candidate) for m in row.get('Mounts', [])):
+            blocker = 'PersistentDataCompatibilityUnverified'
+        elif previous.get('Pending') or previous.get('NeedsFix'):
+            return dict(Status='FIX ONLY', Blocker='PreviousReleaseUnhealthy' if previous.get('NeedsFix')
+                        else 'PreviousReleaseUnverified', Services=names)
+        elif not record or record['Identity'] != identity or record['Images'] != {
+                row['Service']: self.service_runtime(previous, row['Service'])['ImageId'] for row in self.service_rows(old)}:
+            blocker = 'PreviousChecksUnavailable'
+        if not blocker:
+            try:
+                self.check_recovery_images(previous, names)
+            except Rejected as failure:
+                return dict(Status='MANUAL REQUIRED', Blocker=str(failure), Services=names, BlockedServices=failure.changed)
+        return dict(Status='MANUAL REQUIRED' if blocker else 'READY', Blocker=blocker, Services=names)
+
+    def current_checks(self, model):
+        specs = self.request.get('ProjectServices') or [dict(self.request, Service=self.service)]
+        return {row['Service']: dict(Port=row.get('Port'), **{key: spec[key] for key in
+                ('HealthPath', 'VersionPath', 'VersionHash', 'DockerHealthOnly') if spec.get(key)})
+                for row in self.service_rows(model) for spec in specs if spec['Service'] == row['Service']}
+
+    def atomic_bytes(self, path, data):
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+            try:
+                staged.write(data)
+                staged.close()
+                os.replace(staged.name, path)
+            finally:
+                Path(staged.name).unlink(missing_ok=True)
+
+    def prepare_recovery(self, approved):
+        previous, model = approved['Previous'], approved['Model']
+        backup, data = self.verified_archive(previous)
+        policy = approved['Rollback']
+        names = self.affected_services(previous, model)
+        require(set(names) <= set(policy['Services']), 'EffectivePlanChanged')
+        if policy['Status'] == 'READY':
+            self.check_recovery_images(previous, policy['Services'])
+            record = previous['Release']
+            old_runtime = self.pinned_config(data, previous['Model'], record['Pins'])[1]
+            try:
+                self.verify_release(old_runtime, previous, record['Checks'])
+            except Rejected as failure:
+                raise Rejected('PreviousChecksFailed', failure.changed) from None
+            if not record.get('ReleaseId'):
+                self.save_history(previous, record, data)
+        with (backup / 'recovery.json').open('xb') as stream:
+            stream.write(serialized(dict(Identity=approved['Identity'], Directory=str(self.directory),
+                                         Project=self.project, BackupId=self.request['BackupId'],
+                                         Previous=previous, Rollback=policy, AffectedServices=names)))
+
+    def pinned_config(self, data, model, pins):
+        if not pins:
+            return data, model
+        if data.startswith(b'{'):
+            document = json.loads(data)
+        else:
+            effective = json.loads(self.compose('-', 'config', '--format', 'json', data=data, code='InvalidCompose'))
+            document = {'services': effective['services']}
+            for settings in document['services'].values():
+                settings.pop('networks')
+            # Compose interpolates the input again. Preserve literal dollar signs in resolved values.
+            document = json.loads(serialized(document).replace(b'$', b'$$'))
+        reused = model.get('Volumes', {})
+        for name, image in pins.items():
+            require(re.fullmatch(IMAGE_ID, image), 'PreviousImageUnavailable')
+            settings = document['services'][name]
+            settings['image'] = image
+            for mount in settings.get('volumes', []):
+                if mount['type'] == 'volume' and mount['source'] in reused:
+                    mount['volume'] = {'nocopy': True}
+        pinned = serialized(document)
+        return pinned, self.config(pinned)
+
+    def containers_by_service(self):
+        containers = self.container()
+        if self.request.get('ProjectServices'):
+            return containers or {}
+        return {self.service: containers} if containers else {}
+
+    def verify_release(self, runtime_model, previous, checks, replaced=()):
+        initial = self.containers_by_service()
+        rows = self.service_rows(runtime_model)
+        require(set(initial) == set(checks) == {row['Service'] for row in rows}, 'ProjectConflict')
+        verified, results = {}, {}
+        for row in rows:
+            name = row['Service']
+            spec = checks[name]
+            prior = self.service_runtime(previous, name)
+            try:
+                runtime = Deployment.running(self, initial[name], row, prior['ImageId'])
+                if name not in replaced:
+                    require(runtime == prior, 'UnchangedContainerReplaced')
+                health = self.docker_health(initial[name], lambda: self.containers_by_service().get(name))
+                if spec.get('DockerHealthOnly') or spec.get('DockerHealthRequired'):
+                    require(health == 'healthy', 'DockerHealthFailed')
+                http_health, version = None, None
+                if spec.get('HealthPath'):
+                    http_health = probe(spec['HealthPath'], spec['Port'])
+                    require(http_health['Status'] == 'PASS', 'HttpHealthFailed')
+                if spec.get('VersionPath'):
+                    version = probe(spec['VersionPath'], spec['Port'], spec['VersionHash'])
+                    require(version['Status'] == 'PASS', 'HttpVersionFailed')
+                verified[name] = runtime
+                results[name] = dict(**runtime, Health=http_health, Version=version, DockerHealth=health)
+            except Rejected as failure:
+                raise Rejected(str(failure), [name]) from None
+        final = self.containers_by_service()
+        require(set(final) == set(verified), 'ProjectConflict')
+        for row in rows:
+            name = row['Service']
+            if Deployment.running(self, final[name], row, verified[name]['ImageId']) != verified[name]:
+                raise Rejected('ServiceChangedDuringVerification', [name])
+            if final[name]['State'].get('Health', {}).get('Status', 'healthy') != 'healthy':
+                raise Rejected('DockerHealthFailed', [name])
+        return results
+
+    def record_release(self, model, identity, checks, images, pins, release_id=None, compatibility=None):
+        record = dict(Project=self.project, Directory=str(self.directory), FileHash=model['FileHash'],
+                      Identity=identity, Checks=checks, Images=images, Pins=pins)
+        if release_id:
+            record.update(ReleaseId=release_id, Compatibility=compatibility)
+        self.atomic_bytes(self.release, serialized(record))
+
+    def publish_verified(self, current, identity, checks, images, pins, compatibility):
+        model = current['Model']
+        record = dict(Project=self.project, Directory=str(self.directory), FileHash=model['FileHash'],
+                      Identity=identity, Checks=checks, Images=images, Pins=pins,
+                      ReleaseId=self.request['Token'], Compatibility=compatibility)
+        self.save_history(current, record, self.file_bytes(self.active))
+        self.record_release(model, identity, checks, images, pins, record['ReleaseId'], compatibility)
+
+    def private_directory(self, path, create=False, mask=0o077):
+        if create:
+            path.mkdir(mode=0o700, exist_ok=True)
+        meta = path.lstat()
+        require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and not meta.st_mode & mask,
+                'RecoveryEvidenceUnavailable')
+        return path
+
+    def history_root(self, create=False):
+        home = self.private_directory(Path(self.env['HOME']), mask=0o022)
+        return self.private_directory(home / '.devops-quick-history', create)
+
+    def project_history(self, create=False):
+        key = digest(serialized([self.project, str(self.directory)]))
+        return self.private_directory(self.history_root(create) / key, create)
+
+    def register_project(self, identity):
+        path = self.project_history(True) / 'project.json'
+        target = dict(Project=self.project, Directory=str(self.directory), Identity=identity)
+        if os.path.lexists(path):
+            require(json.loads(self.file_bytes(path)) == target, 'TargetIdentityChanged')
+        else:
+            self.atomic_bytes(path, serialized(target))
+
+    def managed_projects(self, identity):
+        targets = {}
+        try:
+            root = self.history_root()
+        except FileNotFoundError:
+            root = None
+        for path in root.iterdir() if root else ():
+            if re.fullmatch('[a-f0-9]{64}', path.name):
+                try:
+                    target = json.loads(self.file_bytes(self.private_directory(path) / 'project.json'))
+                except FileNotFoundError:
+                    continue
+                targets[(target['Project'], target['Directory'])] = target
+        # Discover T26 targets that predate the durable project index.
+        rows = self.docker('container', 'ls', '-a', '--no-trunc', '--filter', 'label=com.docker.compose.project',
+                           '--format', '{{json .}}').decode().splitlines()
+        for line in rows:
+            labels = dict(label.split('=', 1) for label in json.loads(line)['Labels'].split(',') if '=' in label)
+            project = labels.get('com.docker.compose.project', '')
+            directory = labels.get('com.docker.compose.project.working_dir', '')
+            if not re.fullmatch('[a-z0-9][a-z0-9_-]{0,62}', project) or not directory.startswith('/'):
+                continue
+            target = ProjectDeployment(dict(self.request, Project=project, Directory=directory))
+            try:
+                target.directory_checks()
+                if os.path.lexists(target.release) or os.path.lexists(target.pending):
+                    targets.setdefault((project, directory), dict(Project=project, Directory=directory, Identity=identity))
+            except (OSError, Rejected):
+                continue
+        return dict(Projects=[dict(Project=project, Directory=directory) for (project, directory), target
+                              in sorted(targets.items()) if target['Identity'] == identity])
+
+    def compatibility(self, approved):
+        previous, model = approved['Previous'], approved['Model']
+        record = previous.get('Release', {})
+        previous_epoch = previous.get('Compatibility', record.get('Compatibility'))
+        if (self.request.get('ManualRecovery') or
+                approved.get('Rollback', {}).get('Blocker') == 'OperatorSelectedManualRecovery' or
+                any(not mount['ReadOnly'] for candidate in (previous.get('Model'), model) if candidate
+                    for row in self.service_rows(candidate) for mount in row.get('Mounts', []))):
+            return self.request['Token']
+        return previous_epoch or 'initial'
+
+    def copy_archive_binds(self, current, root):
+        if not current.get('BindState'):
+            return
+        root.mkdir(mode=0o700)
+
+        def capture(name, stream, _meta):
+            path = root / name
+            if stream is None:
+                path.mkdir(parents=True, exist_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open('xb') as destination:
+                    shutil.copyfileobj(stream, destination)
+
+        for source, expected in current['BindState'].items():
+            scan = bind_tree(self.directory, source, self.uid, emit=capture, stamps=True)
+            require(scan == expected, 'BindStateChanged')
+            archived = bind_tree(root, source, self.uid)
+            require(all(expected[key] == value for key, value in archived.items()), 'BackupContentMismatch')
+
+    def archive_snapshot(self, backup_id, current, data, stamp):
+        root = self.private_directory(Path(self.env['HOME']), mask=0o022)
+        store = self.private_directory(root / '.devops-cli-backups', True)
+        backup = store / backup_id
+        require(not os.path.lexists(backup), 'BackupContentMismatch')
+        with tempfile.TemporaryDirectory(prefix='.stage-', dir=store) as path:
+            temp = Path(path)
+            staged = temp / 'backup'
+            relative = 'files' + str(self.active)
+            archive = staged / 'archive'
+            payload = archive / relative
+            require(not any(char in str(self.active) for char in '\r\n\t'), 'UnsafeDeploymentDirectory')
+            require(digest(data) == current['Model']['FileHash'], 'ActiveContentChanged')
+            payload.parent.mkdir(parents=True)
+            payload.write_bytes(data)
+            manifest = (f'DEVOPS_BACKUP\t1\t{backup_id}\t{stamp}\tQuick Deploy\n'
+                        f'{len(data)}\t{digest(data)}\t{self.active}\t{relative}\n').encode()
+            (archive / 'manifest.tsv').write_bytes(manifest)
+            self.copy_archive_binds(current, staged / 'binds')
+            require(self.file_bytes(self.active) == data and self.file_bytes(payload) == data and
+                    self.file_bytes(archive / 'manifest.tsv') == manifest, 'BackupContentMismatch')
+            staged.rename(backup)
+        return digest(manifest)
+
+    def save_history(self, current, record, data):
+        self.register_project(record['Identity'])
+        history = self.project_history()
+        release_id = self.release_id(record)
+        path = history / (release_id + '.json')
+        if os.path.lexists(path):
+            return
+        stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        model = current['Model']
+        entry = dict(record, ReleaseId=release_id, Compatibility=record.get('Compatibility', 'initial'),
+                     DeployedAt=stamp if record.get('ReleaseId') else '', Order=time.time_ns(),
+                     Label=', '.join(f"{row['Service']}={row['Image']}"
+                                                      for row in self.service_rows(model)),
+                     ProjectMode=bool(self.request.get('ProjectServices')), BackupId=uuid.uuid4().hex,
+                     BindState=current.get('BindState', {}), VolumeState=current.get('VolumeState', {}))
+        entry['ManifestHash'] = self.archive_snapshot(entry['BackupId'], current, data, stamp)
+        self.atomic_bytes(path, serialized(entry))
+
+    @staticmethod
+    def release_id(record):
+        return record.get('ReleaseId') or digest(serialized(
+            [record[key] for key in ('Directory', 'Project', 'FileHash', 'Identity', 'Checks', 'Images')]))[:32]
+
+    def history_entries(self, identity=None):
+        try:
+            history = self.project_history()
+        except FileNotFoundError:
+            history = None
+        entries = []
+        for path in history.glob('*.json') if history else ():
+            if not re.fullmatch('[a-f0-9]{32}', path.stem):
+                continue
+            try:
+                entry = json.loads(self.file_bytes(path, MAX_RECOVERY_RECORD))
+                require(entry['ReleaseId'] == path.stem and isinstance(entry['DeployedAt'], str) and
+                        all(entry[key] for key in ('Label', 'Identity', 'Project', 'Directory', 'FileHash',
+                                                   'Compatibility', 'Images', 'Checks', 'BackupId', 'ManifestHash')) and
+                        all(key in entry for key in ('ProjectMode', 'BindState', 'VolumeState', 'Pins')),
+                        'ReleaseMetadataUnavailable')
+            except (Rejected, OSError, KeyError, TypeError, ValueError):
+                entry = dict(ReleaseId=path.stem, Label=path.stem, DeployedAt='', Reason='ReleaseMetadataUnavailable')
+            entries.append(entry)
+        if identity:
+            entries.extend(self.legacy_history(identity, {item['ReleaseId'] for item in entries}))
+        return sorted(entries, key=lambda row: (row['DeployedAt'], row.get('Order', 0), row['ReleaseId']), reverse=True)
+
+    def legacy_history(self, identity, retained):
+        try:
+            root = self.private_directory(Path(self.env['HOME']) / '.devops-cli-backups')
+        except FileNotFoundError:
+            return []
+        entries = {}
+        migration = 0
+        for path in root.iterdir():
+            if not re.fullmatch('[a-f0-9]{32}', path.name) or not (path / 'recovery.json').exists():
+                continue
+            try:
+                evidence = self.legacy_recovery_evidence(path.name, identity)
+                previous = evidence['Previous']
+                model = previous['Model']
+                stamp = (path / 'recovery.json').stat().st_mtime
+                if evidence.get('Rollback', {}).get('Blocker') == 'OperatorSelectedManualRecovery':
+                    migration = max(migration, stamp)
+                record = previous.get('Release')
+                release_id = self.release_id(record) if record else path.name
+                if release_id in retained:
+                    continue
+                entry = dict(ReleaseId=release_id, DeployedAt='', Order=int(stamp * 1e9),
+                             Label=', '.join(f"{row['Service']}={row['Image']}"
+                                             for row in (model.get('Services') or [dict(model, Service=model.get('Service', self.service))])),
+                             BackupId=path.name, Reason='ReleaseMetadataUnavailable')
+                if (record and evidence.get('Rollback', {}).get('Status') == 'READY' and
+                        record['Identity'] == identity and record['Project'] == self.project and
+                        record['Directory'] == str(self.directory) and record['FileHash'] == model['FileHash']):
+                    entry.update(record, ReleaseId=release_id, ProjectMode='Services' in model,
+                                 BindState=previous.get('BindState', {}), VolumeState=previous.get('VolumeState', {}),
+                                 Compatibility=record.get('Compatibility', 'initial'), Legacy=True)
+                    entry.pop('Reason')
+                existing = entries.get(release_id)
+                if existing and existing.get('Legacy'):
+                    if entry.get('Legacy'):
+                        old_binds = {source: state['Hash'] for source, state in existing['BindState'].items()}
+                        new_binds = {source: state['Hash'] for source, state in entry['BindState'].items()}
+                        if old_binds != new_binds or existing['VolumeState'] != entry['VolumeState']:
+                            existing['Reason'] = 'ReleaseMetadataUnavailable'
+                    continue
+                if existing and not entry.get('Legacy'):
+                    continue
+                entries[release_id] = entry
+            except (OSError, ValueError, Rejected, KeyError, TypeError):
+                continue
+        for entry in entries.values():
+            if not entry.get('Reason') and entry['Order'] <= migration * 1e9:
+                entry['Reason'] = 'PersistentDataCompatibilityUnverified'
+        return list(entries.values())
+
+    def history_candidate(self, entry, current, identity):
+        require(not entry.get('Reason'), entry.get('Reason'))
+        require(entry['Identity'] == identity and entry['Project'] == self.project and
+                entry['Directory'] == str(self.directory), 'TargetIdentityChanged')
+        target = dict(Model=dict(FileHash=entry['FileHash']), Release=entry, BindState=entry['BindState'],
+                      VolumeState=entry['VolumeState'])
+        backup = type(self)(dict(self.request, BackupId=entry['BackupId']))
+        folder, data = backup.verified_archive(target)
+        backup.verify_archive_manifest(folder, data, entry.get('ManifestHash'))
+        model = target['Model'] = self.config(data)
+        rows = self.service_rows(model)
+        current_rows = self.service_rows(current['Model'])
+        names = {row['Service'] for row in rows}
+        require(set(entry['Checks']) == set(entry['Images']) == names, 'ReleaseMetadataUnavailable')
+        require(not any(not mount['ReadOnly'] for candidate in (model, current['Model'])
+                        for row in self.service_rows(candidate) for mount in row.get('Mounts', [])) and
+                entry['Compatibility'] == current.get('Compatibility',
+                                                       current.get('Release', {}).get('Compatibility', 'initial')),
+                'PersistentDataCompatibilityUnverified')
+        require(names == {row['Service'] for row in current_rows} and
+                model.get('Volumes', {}) == current['Model'].get('Volumes', {}) and
+                set(entry['BindState']) == set(current.get('BindState', {})), 'RecoveryTopologyChanged')
+        attachments = [{(row['Service'], mount['Source'], mount['Target']) for row in candidate
+                        for mount in row.get('Mounts', []) if mount['Type'] == 'volume'}
+                       for candidate in (rows, current_rows)]
+        require(attachments[0] == attachments[1], 'RecoveryTopologyChanged')
+        require(entry['VolumeState'] == current.get('VolumeState', {}), 'VolumeIdentityUnverified')
+        runtime = {}
+        for row in rows:
+            name = row['Service']
+            row['ImageId'] = entry['Images'][name]
+            runtime[name] = dict(ImageId=row['ImageId'])
+        target['Runtime'] = runtime if self.request.get('ProjectServices') else runtime[self.service]
+        self.check_recovery_images(target, names)
+        self.check_container_names(current, model)
+        current_ports = {b['Port']: (row['Service'], b['HostIP']) for row in current_rows for b in row['Bindings']}
+        for row in rows:
+            for binding in row['Bindings']:
+                port = binding['Port']
+                if port in current_ports:
+                    require(current_ports[port] == (row['Service'], binding['HostIP']), 'UpdateAddressChanged')
+                if port not in current_ports or self.service_runtime(current, row['Service']).get('State'):
+                    self.check_free_port(port)
+        # Validate the full archived bind set, including files that still match the active release.
+        if self.request.get('ProjectServices'):
+            backup.verify_bind_backup(dict(BindPlan={source: dict(Action='Replace') for source in entry['BindState']}),
+                                      target)
+        incoming = dict(current['Model'], BindPlan={
+            source: dict(state, Action='Replace') for source, state in current.get('BindState', {}).items()
+            if any(state[key] != entry['BindState'][source][key] for key in ('Kind', 'Hash', 'Bytes', 'Entries'))})
+        return target, data, incoming
+
+    def historical_operation(self, identity):
+        self.directory_checks()
+        require(self.directory.exists(), 'PreviousComposeUnverified')
+        with self.lock():
+            entries = self.history_entries(identity)
+            record = json.loads(self.file_bytes(self.release, MAX_RECOVERY_RECORD)) if self.release.exists() else {}
+            marker = self.file_bytes(self.pending) if os.path.lexists(self.pending) else None
+            pending = None
+            completion_confirmed = False
+            if marker is not None:
+                try:
+                    pending = self.pending_journal()
+                    self.finished_operation(pending)
+                    completion_confirmed = True
+                except Rejected as failure:
+                    if str(failure) not in ('OperationCompletionUnknown', 'RecoveryEvidenceUnavailable'):
+                        raise
+            require(self.active.exists(), 'PreviousComposeUnverified')
+            data = self.file_bytes(self.active)
+            history_record = next((entry for entry in entries if not entry.get('Reason')), {})
+            checks = (pending['Inputs'].get('ProjectServices') or [dict(Service=pending['Inputs']['Service'])]
+                      if pending else [dict(Service=name) for name in (record or history_record).get('Checks', {})])
+            require(checks, 'ReleaseMetadataUnavailable')
+            require(not record or record['Identity'] == identity, 'TargetIdentityChanged')
+            active_id = self.release_id(record) if record else None
+            active_entry = next((entry for entry in entries if entry['ReleaseId'] == active_id), {})
+            project_mode = ('Services' in pending['Approved']['Model'] if pending else
+                            (active_entry or history_record).get('ProjectMode', data.startswith(b'{')))
+            request = dict(self.request, Service=checks[0]['Service'])
+            if project_mode:
+                request['ProjectServices'] = checks
+            deploy = (ProjectDeployment if project_mode else Deployment)(request)
+            deploy.locked = True
+            def inspect_current():
+                observed = deploy.snapshot(allow_pending=True, rollback=marker is not None, rollback_journal=pending)
+                if not observed.get('Release') and record.get('Compatibility'):
+                    observed.setdefault('Compatibility', record['Compatibility'])
+                return observed
+
+            current = inspect_current()
+            require(current['Type'] == 'Update' and (marker is not None or current.get('Release')),
+                    'RecoveryStateAmbiguous')
+            if pending:
+                active_id = current.get('ActiveReleaseId')
+            elif not current.get('Release'):
+                active_id = None
+            current_label = ', '.join(f"{row['Service']}={row['Image']}" for row in deploy.service_rows(current['Model']))
+            summary = dict(Current=current_label, CurrentReleaseId=active_id, Pending=marker is not None,
+                           CanVerify=completion_confirmed,
+                           PreviousCompletionUnconfirmed=marker is not None and not completion_confirmed)
+            selected = request.get('ReleaseId')
+            if not selected:
+                releases = []
+                for entry in entries:
+                    release_id = entry['ReleaseId']
+                    reason = 'ActiveRelease' if release_id == active_id and marker is None else None
+                    if not reason:
+                        try:
+                            deploy.history_candidate(entry, current, identity)
+                        except Rejected as failure:
+                            if str(failure) in (*SUDO_ERRORS, 'DaemonConnectionFailed', 'TimedOut'):
+                                raise
+                            reason = str(failure)
+                        except (OSError, ValueError, TypeError, KeyError):
+                            reason = 'ReleaseMetadataUnavailable'
+                    releases.append(dict(ReleaseId=release_id, Label=entry['Label'], DeployedAt=entry['DeployedAt'],
+                                         Active=release_id == active_id, Available=not reason, Reason=reason))
+                if active_id and not any(row['Active'] for row in releases):
+                    stamp = (time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.active.stat().st_mtime))
+                             if marker is not None else '')
+                    releases.insert(0, dict(ReleaseId=active_id, Label=current_label, DeployedAt=stamp,
+                                            Active=True, Available=False, Reason='VerificationPending' if completion_confirmed
+                                            else 'ReleaseMetadataUnavailable'))
+                releases.sort(key=lambda row: row['DeployedAt'], reverse=True)
+                return dict(summary, Releases=releases)
+            require(re.fullmatch('[a-f0-9]{32}', selected), 'ReleaseMetadataUnavailable')
+            require(selected != active_id or marker is not None, 'ActiveRelease')
+            entry = next((item for item in entries if item['ReleaseId'] == selected), None)
+            require(entry, 'ReleaseMetadataUnavailable')
+            target, archived, incoming = deploy.history_candidate(entry, current, identity)
+            names = sorted(entry['Images'])
+            runtime = deploy.pinned_config(archived, target['Model'], entry['Pins'])[1]
+            rows = {row['Service']: row for row in deploy.service_rows(runtime)}
+            containers = deploy.containers_by_service()
+            review = digest(serialized([identity, request['Token'], entry, current, pending,
+                                        digest(marker) if marker is not None else None, completion_confirmed,
+                                        deploy.recovery_runtime(containers)]))
+            result = dict(summary, Review=review, Selected=entry['Label'], ReleaseId=selected,
+                          DeployedAt=entry['DeployedAt'], SelectedBackupId=entry['BackupId'],
+                          BackupId=request['Token'], Services=names, Images=entry['Images'],
+                          CurrentImages={name: container['Image'] for name, container in containers.items()},
+                          RestoreBinds=list(incoming['BindPlan']), PreserveVolumes=list(entry['VolumeState']))
+            if request['Action'] != 'history_apply':
+                return result
+            require(review == request['Review'], 'PendingReviewChanged')
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            try:
+                deploy.archive_snapshot(request['Token'], current, data, stamp)
+            except OSError:
+                raise Rejected('BackupCreationFailed') from None
+            backup = type(deploy)(dict(request, BackupId=request['Token']))
+            folder, captured = backup.verified_archive(current)
+            backup.verify_archive_manifest(folder, captured)
+            if project_mode:
+                backup.verify_bind_backup(dict(BindPlan={source: dict(Action='Replace')
+                                                         for source in current.get('BindState', {})}), current)
+            latest_marker = self.file_bytes(self.pending) if os.path.lexists(self.pending) else None
+            require(inspect_current() == current and latest_marker == marker and self.identity() == identity and
+                    deploy.recovery_runtime(deploy.containers_by_service()) == deploy.recovery_runtime(containers),
+                    'RecoveryStateAmbiguous')
+            deploy.check_recovery_images(target, names)
+            deploy.stage.mkdir(mode=0o700)
+            pins = entry['Images']
+            expected = dict(target['Model'], BindPlan={source: dict(entry['BindState'][source], Action='Replace')
+                                                       for source in incoming['BindPlan']})
+            journal = dict(Token=request['Token'], Tracked=True, Selected=selected, Compatibility=entry['Compatibility'],
+                           Approved=dict(Identity=identity, Previous=current, Model=expected), Pins=pins,
+                           Inputs=dict(BackupId=request['Token'], Service=deploy.service,
+                                       **({'ProjectServices': checks} if project_mode else {})))
+            if marker and re.fullmatch(rb'[a-f0-9]{32}', marker):
+                journal['SupersedesPending'] = marker.decode('ascii')
+            journal_data = serialized(journal)
+            require(len(journal_data) <= MAX_RECOVERY_RECORD, 'RecoveryEvidenceUnavailable')
+            deploy.atomic_bytes(deploy.stage / 'pending.json', journal_data)
+            deploy.atomic_bytes(deploy.stage / 'compose-operation', b'not-started')
+            deploy.atomic_bytes(deploy.pending, request['Token'].encode('ascii'))
+            deploy.request['BackupId'] = entry['BackupId']
+            self.published = True
+            result['Runtime'] = deploy.restore_release(target, incoming, identity, names, archived, rows, containers)
+            deploy.request['BindInputs'] = incoming['BindPlan']
+            try:
+                deploy.cleanup()
+            except (OSError, Rejected):
+                result['StageCleanup'] = 'UNVERIFIED'
+            return result
+
+    def recovery_storage(self, previous, model, containers, restored=False):
+        if not self.request.get('ProjectServices'):
+            return
+        require(self.volume_state(previous['Model'], containers) == previous.get('VolumeState', {}),
+                'VolumeIdentityUnverified')
+        for source, old in previous.get('BindState', {}).items():
+            actual = bind_tree(self.directory, source, self.uid)
+            incoming = model.get('BindPlan', {}).get(source, {})
+            require(all(old[key] == value for key, value in actual.items()) or
+                    (not restored and all(incoming.get(key) == value for key, value in actual.items())),
+                    'BindStateChanged')
+
+    @staticmethod
+    def recovery_runtime(containers):
+        return {name: (item['Id'], item['Image'], item['Config']['Image'], item['Config']['Labels'],
+                       item['State']['Status'], item['State']['StartedAt'],
+                       sorted(item['Mounts'], key=lambda mount: mount['Destination']))
+                for name, item in containers.items()}
+
+    def recovery_inputs(self, approved, names):
+        previous, model = approved['Previous'], approved['Model']
+        require(self.identity() == approved['Identity'], 'TargetIdentityChanged')
+        require(self.file_bytes(self.pending) == self.request['Token'].encode('ascii'), 'StorageRecoveryRequired')
+        require(digest(self.file_bytes(self.active)) == model['FileHash'], 'ActiveContentChanged')
+        _, old_data = self.verified_archive(previous)
+        record = previous['Release']
+        old_rows = {row['Service']: row for row in self.service_rows(
+                    self.pinned_config(old_data, previous['Model'], record['Pins'])[1])}
+        incoming = {row['Service']: row for row in self.service_rows(model)}
+        containers = self.containers_by_service()
+        require(set(old_rows) - set(names) <= set(containers) <= set(old_rows), 'ProjectConflict')
+        for name, container in containers.items():
+            prior = self.service_runtime(previous, name)
+            old = old_rows[name]
+            if name not in names:
+                require(Deployment.running(self, container, old, prior['ImageId']) == prior,
+                        'UnchangedContainerReplaced')
+                continue
+            labels = container['Config']['Labels']
+            expected = {'project': self.project, 'service': name, 'oneoff': 'False',
+                        'project.working_dir': str(self.directory)}
+            require(all(labels.get('com.docker.compose.' + key) == value for key, value in expected.items()) and
+                    labels.get('com.docker.compose.project.config_files') in (str(self.active), '-'), 'ProjectConflict')
+            observed = (container['Image'], container['Config']['Image'], labels.get('com.docker.compose.config-hash'))
+            options = [(prior['ImageId'], old), (incoming[name]['ImageId'], incoming[name])]
+            match = next((row for image, row in options if observed == (image, row['Image'], row['ServiceHash'])), None)
+            require(match is not None, 'RecoveryStateAmbiguous')
+            self.check_mounts(container, match)
+        self.recovery_storage(previous, model, containers)
+        self.check_recovery_images(previous, names)
+        if self.request.get('ProjectServices'):
+            self.verify_bind_backup(model, previous)
+        return old_data, old_rows, containers
+
+    def recover(self, approved, names):
+        previous, model = approved['Previous'], approved['Model']
+        old_data, old_rows, containers = self.recovery_inputs(approved, names)
+        return self.restore_release(previous, model, approved['Identity'], names, old_data, old_rows, containers)
+
+    def restore_release(self, previous, model, identity, names, old_data, old_rows, containers):
+        record = previous['Release']
+        if (self.stage / 'pending.json').exists():
+            with (self.stage / 'recovery-attempt').open('xb'):
+                pass
+        pins = dict(record['Pins'], **{name: record['Images'][name] for name in names})
+        pinned, runtime_model = self.pinned_config(old_data, previous['Model'], pins)
+        if names and previous['Model'].get('Volumes'):
+            document = json.loads(pinned)
+            document['volumes'] = {key: dict(name=name, external=True)
+                                   for key, name in previous['Model']['Volumes'].items()}
+            # Recovery must fail if a verified volume disappears instead of creating a replacement.
+            pinned = serialized(document)
+        replacements = [source for source, entry in model.get('BindPlan', {}).items() if entry['Action'] == 'Replace']
+        if replacements:
+            recovery = self.stage / 'recovery-binds'
+            recovery.mkdir(mode=0o700)
+            backup = self.bind_backup_path()
+
+            def copy(name, stream, _meta):
+                path = recovery / name
+                if stream is None:
+                    path.mkdir(parents=True, exist_ok=True)
+                    path.chmod(0o755)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    with path.open('xb') as destination:
+                        shutil.copyfileobj(stream, destination)
+                    path.chmod(0o644)
+
+            for source in replacements:
+                expected = previous['BindState'][source]
+                for actual in (bind_tree(backup, source, self.uid, emit=copy), bind_tree(recovery, source, self.uid)):
+                    require(all(expected[key] == value for key, value in actual.items()), 'BackupContentMismatch')
+        current = self.containers_by_service()
+        require(self.identity() == identity and
+                self.recovery_runtime(containers) == self.recovery_runtime(current), 'RecoveryStateAmbiguous')
+        self.recovery_storage(previous, model, current)
+        if (self.stage / 'pending.json').exists():
+            self.atomic_bytes(self.stage / 'compose-operation', b'not-started')
+        self.recovery_started = True
+        for index, source in enumerate(replacements):
+            target = self.directory / source
+            if (recovery / source).is_dir():
+                target.rename(recovery / ('.displaced-' + str(index)))
+            os.replace(recovery / source, target)
+        self.atomic_bytes(self.active, old_data)
+        if names:
+            self.compose('-', 'up', '--detach', '--no-deps', '--force-recreate', '--no-build', '--pull', 'never',
+                         *names, data=pinned, seconds=90, code='ComposeUpFailed')
+        require(digest(self.file_bytes(self.active)) == previous['Model']['FileHash'], 'ActiveContentChanged')
+        self.recovery_storage(previous, model, self.containers_by_service(), restored=True)
+        runtime = self.verify_release(runtime_model, previous, record['Checks'], replaced=names)
+        final = self.containers_by_service()
+        self.recovery_storage(previous, model, final, restored=True)
+        for name in names:
+            targets = {mount['Target'] for mount in old_rows[name].get('Mounts', []) if mount['Type'] == 'volume'}
+            protected = {mount['Target'] for mount in final[name]['HostConfig'].get('Mounts') or []
+                         if mount['Type'] == 'volume' and mount.get('VolumeOptions', {}).get('NoCopy') is True}
+            require(targets <= protected, 'VolumeAttachmentUnverified')
+        require(self.identity() == identity and
+                digest(self.file_bytes(self.active)) == previous['Model']['FileHash'], 'RecoveryStateAmbiguous')
+        self.record_release(previous['Model'], identity, record['Checks'], record['Images'], pins,
+                            record.get('ReleaseId'), record.get('Compatibility'))
+        self.pending.unlink()
+        return [dict(Service=name, **item) for name, item in runtime.items()]
+
+    def transaction(self):
+        approved = self.request['Approved']
+        policy = approved['Rollback']
+        previous, model = approved['Previous'], approved['Model']
+        names = self.affected_services(previous, model) if previous['Type'] == 'Update' else []
+        rollback = dict(Status='SKIPPED', Services=names, Reason=policy.get('Blocker'))
+        failure_stage, checked, failure, failed_services = 'Apply', None, None, []
+        uncertain = (*SUDO_ERRORS, 'ComposeUnconfirmed', 'StateUnverified', 'DaemonConnectionFailed',
+                     'OperatorCancelled', 'TimedOut')
+        with self.lock():
+            try:
+                self.apply()
+                failure_stage = 'Verify'
+                checked = self.verify()
+                if self.request.get('ProjectServices'):
+                    failed_services = [row['Service'] for row in checked['Services'] if row['Status'] != 'PASS']
+                    if failed_services:
+                        failure = next(row['Reason'] for row in checked['Services'] if row['Status'] != 'PASS')
+                else:
+                    for name, code in (('Health', 'HttpHealthFailed'), ('Version', 'HttpVersionFailed')):
+                        if checked.get(name) and checked[name]['Status'] != 'PASS':
+                            failure, failure_stage, failed_services = code, name, [self.service]
+                            break
+                if not failure:
+                    self.save_verified(approved, checked)
+                    self.pending.unlink()
+            except (Rejected, OSError, ValueError, KeyError, TypeError, KeyboardInterrupt) as error:
+                failure = str(error) if isinstance(error, Rejected) else (
+                    'OperatorCancelled' if isinstance(error, KeyboardInterrupt) else 'StateUnverified')
+                failed_services = error.changed if isinstance(error, Rejected) else []
+                if not failed_services and not self.request.get('ProjectServices'):
+                    failed_services = [self.service]
+            if not failure:
+                return dict(Verification=checked, Rollback=rollback)
+            result = dict(Verification=checked, Failure=failure, FailureStage=failure_stage,
+                          FailureServices=failed_services or names, Rollback=rollback)
+            if not self.published:
+                if self.pending.exists() and self.file_bytes(self.pending) == self.request['Token'].encode('ascii'):
+                    if previous.get('Pending'):
+                        self.atomic_bytes(self.pending, previous['Pending'].encode('ascii'))
+                    else:
+                        self.pending.unlink()
+                return result
+            if previous['Type'] == 'Update':
+                rollback['Status'] = 'MANUAL REQUIRED'
+                if failure in uncertain:
+                    rollback['Reason'] = 'RecoveryStateAmbiguous'
+                elif policy['Status'] == 'READY':
+                    self.recovery_started = False
+                    try:
+                        rollback.update(Status='VERIFIED', Reason=None, Runtime=self.recover(approved, names))
+                    except (Rejected, OSError, ValueError, KeyError, TypeError, KeyboardInterrupt) as error:
+                        rollback.update(Status='FAILED' if self.recovery_started else 'MANUAL REQUIRED',
+                                        Reason=str(error) if isinstance(error, Rejected) else 'RecoveryStateAmbiguous')
+            if rollback['Status'] != 'VERIFIED':
+                try:
+                    result['Observation'] = self.observe()
+                except (Rejected, OSError, ValueError, KeyError, TypeError):
+                    result['Observation'] = {'State': 'Unverified'}
+            return result
+
+    def save_verified(self, approved, checked):
+        model = approved['Model']
+        images = {row['Service']: row['ImageId'] for row in self.service_rows(model)}
+        checks = self.current_checks(model)
+        for row in checked.get('Services', [dict(checked, Service=self.service)]):
+            if row['DockerHealth'] == 'healthy':
+                checks[row['Service']]['DockerHealthRequired'] = True
+        current = dict(Model=model)
+        if self.request.get('ProjectServices'):
+            current.update(self.verify_storage(model, approved['Previous'], self.container()))
+        self.publish_verified(current, approved['Identity'], checks, images, self.retained_pins, self.compatibility(approved))
+
+    def legacy_recovery_evidence(self, backup_id, identity):
+        backup = ProjectDeployment.bind_backup_path(self, backup_id).parent
+        evidence = json.loads(self.file_bytes(backup / 'recovery.json', MAX_RECOVERY_RECORD))
+        require(evidence['Directory'] == str(self.directory) and evidence['Project'] == self.project and
+                evidence['BackupId'] == backup_id and evidence['Identity'] == identity,
+                'RecoveryEvidenceUnavailable')
+        return evidence
+
+    def legacy_backup_matches(self, identity, checksum):
+        root = Path(self.env['HOME']) / '.devops-cli-backups'
+        if not os.path.lexists(root):
+            return []
+        meta = root.lstat()
+        require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and not meta.st_mode & 0o077,
+                'RecoveryEvidenceUnavailable')
+        matches = []
+        for path in root.iterdir():
+            if not re.fullmatch('[a-f0-9]{32}', path.name):
+                continue
+            try:
+                evidence = self.legacy_recovery_evidence(path.name, identity)
+                previous = evidence['Previous']
+                if previous.get('Release') and previous['Model']['FileHash'] == checksum:
+                    matches.append(evidence)
+                    if len(matches) == 2:
+                        break
+            except (OSError, ValueError, Rejected, KeyError, TypeError):
+                continue
+        return matches
+
+    def pending_operation(self):
+        identity = self.inspect_access()
+        self.directory_checks()
+        if not self.directory.exists():
+            return dict(Disposition='NONE')
+        with self.lock():
+            if not os.path.lexists(self.pending):
+                return dict(Disposition='NONE')
+            marker = self.file_bytes(self.pending)
+            require(re.fullmatch(rb'[a-f0-9]{32}', marker), 'RecoveryEvidenceUnavailable')
+            request = dict(self.request, Token=marker.decode('ascii'), Recovery=True)
+            stage = self.directory / ('.devops-quick-' + request['Token'])
+            evidence, approved, previous = {}, None, None
+            if os.path.lexists(stage):
+                meta = stage.lstat()
+                require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and
+                        stat.S_IMODE(meta.st_mode) == 0o700, 'RecoveryEvidenceUnavailable')
+                if os.path.lexists(stage / 'pending.json'):
+                    evidence = json.loads(self.file_bytes(stage / 'pending.json', MAX_RECOVERY_RECORD))
+                    require(evidence['Token'] == request['Token'], 'RecoveryEvidenceUnavailable')
+                    request.update(evidence['Inputs'])
+                    approved = evidence['Approved']
+                    previous = approved['Previous']
+                    require(approved['Identity'] == identity, 'TargetIdentityChanged')
+                    if evidence.get('Tracked'):
+                        self.finished_operation()
+                    if evidence.get('Selected'):
+                        return self.verify_interrupted_rollback(identity, evidence)
+            data = self.file_bytes(self.active) if os.path.lexists(self.active) else b''
+            checksum = digest(data) if data else None
+            checks, matches = {}, []
+            if not approved:
+                if request.get('BackupId'):
+                    try:
+                        evidence = self.legacy_recovery_evidence(request['BackupId'], identity)
+                    except (OSError, ValueError, Rejected, KeyError, TypeError):
+                        raise Rejected('RecoveryEvidenceUnavailable') from None
+                elif checksum:
+                    matches = self.legacy_backup_matches(identity, checksum)
+                    if len(matches) == 1:
+                        evidence = matches[0]
+                        request['BackupId'] = evidence['BackupId']
+                previous = evidence.get('Previous')
+                # A legacy marker cannot prove which incoming release was approved.
+                checks = (previous or {}).get('Release', {}).get('Checks', {})
+                if not previous and os.path.lexists(self.release):
+                    checks = json.loads(self.file_bytes(self.release))['Checks']
+                request['ProjectServices'] = [dict(Service=name) for name in checks]
+                request['Service'] = next(iter(checks), self.service)
+                if previous and 'Services' not in previous['Model']:
+                    request.pop('ProjectServices', None)
+            deploy = (ProjectDeployment if request.get('ProjectServices') else Deployment)(request)
+            deploy.locked = True
+            # Project inspection includes stopped containers and exposes only identity and status.
+            containers = ProjectDeployment.container(deploy) or {}
+            details = [dict(Service=name, Container=item['Id'], ImageId=item['Image'], State=item['State']['Status'])
+                       for name, item in sorted(containers.items())]
+            result = dict(Disposition='MANUAL REQUIRED', Reason='RecoveryEvidenceUnavailable',
+                          BackupId=request.get('BackupId'), ComposeSHA256=checksum, Services=details)
+            if len(matches) > 1:
+                result.update(Reason='PendingBackupAmbiguous', CandidateBackupIds=[item['BackupId'] for item in matches])
+            save = None
+            if approved and checksum == approved['Model']['FileHash']:
+                try:
+                    if previous['Type'] == 'Update':
+                        folder, archived = deploy.verified_archive(previous)
+                        deploy.verify_archive_manifest(folder, archived)
+                        if request.get('ProjectServices'):
+                            deploy.verify_bind_backup(approved['Model'], previous)
+                    deploy.request['Approved'] = approved
+                    deploy.retained_pins = evidence['Pins']
+                    deploy.runtime_model = deploy.pinned_config(data, approved['Model'], deploy.retained_pins)[1]
+                    checked = deploy.verify()
+                    for row in checked.get('Services', []):
+                        require(row['Status'] == 'PASS', row['Reason'] if row['Status'] != 'PASS' else 'StateUnverified')
+                    for probe_name in ('Health', 'Version'):
+                        require(not checked.get(probe_name) or checked[probe_name]['Status'] == 'PASS',
+                                'Http' + probe_name + 'Failed')
+                    save = lambda: deploy.save_verified(approved, checked)
+                    result.update(Disposition='UNLOCK', Reason=None, Release='Approved update')
+                except Rejected as failure:
+                    result['Reason'] = str(failure)
+            if result['Disposition'] != 'UNLOCK' and data and (previous and previous.get('Model') or checks) and len(matches) < 2:
+                try:
+                    if previous:
+                        require(checksum == previous['Model']['FileHash'], 'ActiveContentChanged')
+                        _, archived = deploy.verified_archive(previous)
+                        require(archived == data, 'BackupContentMismatch')
+                        old = previous
+                        record = old.get('Release')
+                        require(not any(not mount['ReadOnly'] for row in deploy.service_rows(old['Model'])
+                                        for mount in row.get('Mounts', [])) and
+                                (approved or evidence).get('Rollback', {}).get('Blocker') != 'OperatorSelectedManualRecovery',
+                                'PersistentDataCompatibilityUnverified')
+                    else:
+                        old = deploy.snapshot(allow_pending=True)
+                        require(not old.get('BindState') and not old.get('VolumeState'), 'RecoveryEvidenceUnavailable')
+                        record = old.get('Release')
+                    require(record and record['Identity'] == identity and record['FileHash'] == checksum and
+                            record['Project'] == self.project and record['Directory'] == str(self.directory),
+                            'PreviousChecksUnavailable')
+                    pins = record['Pins']
+                    if approved and os.path.lexists(stage / 'recovery-attempt'):
+                        pins = dict(pins, **{name: record['Images'][name] for name in
+                                             deploy.affected_services(old, approved['Model'])})
+                    live_model = deploy.pinned_config(data, old['Model'], pins)[1]
+                    names = list(record['Checks'])
+                    for name in names:
+                        require(deploy.service_runtime(old, name)['ImageId'] == record['Images'][name], 'RunningImageMismatch')
+                    deploy.recovery_storage(old, {}, containers, restored=True)
+                    deploy.verify_release(live_model, old, record['Checks'], replaced=names)
+                    deploy.recovery_storage(old, {}, deploy.containers_by_service(), restored=True)
+                    save = lambda: deploy.record_release(old['Model'], identity, record['Checks'], record['Images'], pins,
+                                                         record.get('ReleaseId'), record.get('Compatibility'))
+                    result.update(Disposition='UNLOCK', Reason=None, Release='Recorded release')
+                except Rejected as failure:
+                    if not approved or checksum == previous.get('Model', {}).get('FileHash'):
+                        result['Reason'] = str(failure)
+            names = []
+            attempted = os.path.lexists(stage / 'recovery-attempt')
+            if result['Disposition'] != 'UNLOCK' and attempted:
+                result['Reason'] = 'RecoveryAlreadyAttempted'
+            elif (result['Disposition'] != 'UNLOCK' and approved and previous['Type'] == 'Update' and
+                  approved['Rollback']['Status'] == 'READY'):
+                try:
+                    names = deploy.affected_services(previous, approved['Model'])
+                    deploy.recovery_inputs(approved, names)
+                    result.update(Disposition='RESTORE', Reason=None, AffectedServices=names,
+                                  RestoreImages={name: deploy.service_runtime(previous, name)['ImageId'] for name in names},
+                                  RestoreBinds=[source for source, entry in approved['Model'].get('BindPlan', {}).items()
+                                                if entry['Action'] == 'Replace'])
+                except Rejected as failure:
+                    result['Reason'] = str(failure)
+            if result['Disposition'] in ('UNLOCK', 'RESTORE'):
+                if not evidence.get('Tracked'):
+                    result.update(Disposition='MANUAL REQUIRED', Reason='OperationCompletionUnknown')
+                else:
+                    live = ProjectDeployment.container(deploy) or {}
+                    require(self.recovery_runtime(containers) == self.recovery_runtime(live) and self.identity() == identity and
+                            self.file_bytes(self.active) == data and self.file_bytes(self.pending) == marker, 'RecoveryStateAmbiguous')
+                    result['Review'] = digest(serialized([request['Token'], identity, evidence, result, self.recovery_runtime(live)]))
+            if self.request['Action'] == 'pending_apply':
+                self.finished_operation()
+                require(result.get('Review') and result['Review'] == self.request['Review'], 'PendingReviewChanged')
+                self.published = True
+                if result['Disposition'] == 'RESTORE':
+                    result['Runtime'] = deploy.recover(approved, names)
+                else:
+                    save()
+                    self.pending.unlink()
+                result['Disposition'] = 'VERIFIED'
+                if approved:
+                    deploy.request['BindInputs'] = approved['Model'].get('BindPlan')
+                    try:
+                        deploy.cleanup()
+                    except (OSError, Rejected):
+                        result['StageCleanup'] = 'UNVERIFIED'
+            return result
+
+    def verify_interrupted_rollback(self, identity, evidence):
+        request = dict(self.request, **evidence['Inputs'])
+        deploy = (ProjectDeployment if request.get('ProjectServices') else Deployment)(request)
+        deploy.locked = True
+        current = deploy.snapshot()
+        active_id = current.get('ActiveReleaseId')
+        entry = next((item for item in self.history_entries(identity) if item['ReleaseId'] == active_id), None)
+        if not entry and active_id != evidence['Selected']:
+            entry = evidence['Approved']['Previous'].get('Release')
+        require(entry and not entry.get('Reason') and entry['Identity'] == identity and
+                entry['FileHash'] == current['Model']['FileHash'] and
+                entry['Images'] == {name: deploy.service_runtime(current, name)['ImageId'] for name in entry['Checks']},
+                'ReleaseMetadataUnavailable')
+        data = self.file_bytes(self.active)
+        pins = current['Pins']
+        runtime = deploy.pinned_config(data, current['Model'], pins)[1]
+        services = deploy.verify_release(runtime, current, entry['Checks'])
+        require(deploy.snapshot() == current, 'RecoveryStateAmbiguous')
+        review = digest(serialized([self.request['Token'], evidence, current]))
+        if self.request['Action'] == 'pending_apply':
+            require(self.request['Review'] == review, 'PendingReviewChanged')
+            self.published = True
+            deploy.record_release(current['Model'], identity, entry['Checks'], entry['Images'], pins,
+                                  entry.get('ReleaseId'), entry.get('Compatibility'))
+            self.pending.unlink()
+        return dict(Disposition='VERIFIED' if self.published else 'UNLOCK', Review=review,
+                    Release=entry.get('Label', active_id),
+                    Services=[dict(Service=name, **row) for name, row in services.items()])
 
     def check_free_port(self, port):
         ss = shutil.which('ss', path=self.env.get('PATH'))
@@ -963,14 +2286,15 @@ class Deployment:
             model = approved['Model']
             require(digest(self.file_bytes(self.active)) == model['FileHash'], 'ActiveContentChanged')
             container = self.container()
-            runtime = self.running(container, model, model['ImageId'])
+            runtime_model = self.runtime_model or model
+            runtime = self.running(container, runtime_model, model['ImageId'])
             docker_health = self.docker_health(container, self.container)
             health = probe(self.request['HealthPath'], model['Port'])
             version = None
             if health['Status'] == 'PASS' and self.request.get('VersionPath'):
                 version = probe(self.request['VersionPath'], model['Port'], self.request['VersionHash'])
             final = self.container()
-            require(self.running(final, model, model['ImageId']) == runtime, 'ServiceChangedDuringVerification')
+            require(self.running(final, runtime_model, model['ImageId']) == runtime, 'ServiceChangedDuringVerification')
             require(final['State'].get('Health', {}).get('Status', 'healthy') == 'healthy', 'DockerHealthFailed')
             return dict(Runtime=runtime, DockerHealth=docker_health, Health=health, Version=version)
 
@@ -1021,8 +2345,9 @@ class Deployment:
                         result['State'] = str(failure)
                     results.append(result)
                 result = dict(ActiveFile=active, Services=results)
-                if approved['Model'].get('BindPlan') or approved['Model'].get('Volumes'):
+                if self.request.get('Recovery') or approved['Model'].get('BindPlan') or approved['Model'].get('Volumes'):
                     result['StoragePending'] = os.path.lexists(self.pending)
+                if approved['Model'].get('BindPlan') or approved['Model'].get('Volumes'):
                     result['Binds'] = {}
                     for source, entry in approved['Model'].get('BindPlan', {}).items():
                         try:
@@ -1049,23 +2374,27 @@ class Deployment:
                     except Rejected as failure:
                         if str(failure) in SUDO_ERRORS:
                             raise
-            return dict(ActiveFile=active, Container=state, ObservedImageId=actual)
+            return dict(ActiveFile=active, Container=state, ObservedImageId=actual,
+                        StoragePending=os.path.lexists(self.pending))
 
     def cleanup(self):
         with self.lock():
+            require(not os.path.lexists(self.pending) or
+                    self.file_bytes(self.pending) != self.request['Token'].encode('ascii'), 'StorageRecoveryRequired')
             if os.path.lexists(self.stage):
                 meta = self.stage.lstat()
                 require(stat.S_ISDIR(meta.st_mode) and meta.st_uid == self.uid and
                         stat.S_IMODE(meta.st_mode) == 0o700, 'StageCleanupUnverified')
                 if self.request.get('BindInputs'):
-                    allowed = re.compile(r'compose\.yaml|binds\.tar|binds|displaced-[0-9]+')
+                    allowed = re.compile(r'compose\.yaml|binds\.tar|binds|displaced-[0-9]+|recovery-binds|pending\.json|recovery-attempt|compose-operation')
                     require(all(allowed.fullmatch(p.name) for p in self.stage.iterdir()) and
                             not any(path == self.stage or self.stage in path.parents for path in mountpoints()),
                             'StageCleanupUnverified')
                     shutil.rmtree(self.stage)
                 else:
-                    if os.path.lexists(self.staged):
-                        self.staged.unlink()
+                    for path in (self.staged, self.stage / 'pending.json', self.stage / 'recovery-attempt',
+                                 self.stage / 'compose-operation'):
+                        path.unlink(missing_ok=True)
                     self.stage.rmdir()
         return {}
 
@@ -1223,8 +2552,8 @@ class ProjectDeployment(Deployment):
                 raise Rejected(str(failure), [source]) from None
         model['BindPlan'] = plan
 
-    def bind_backup_path(self):
-        backup_id = self.request['BackupId']
+    def bind_backup_path(self, backup_id=None):
+        backup_id = backup_id if backup_id is not None else self.request['BackupId']
         require(re.fullmatch('[a-f0-9]{32}', backup_id), 'BackupContentMismatch')
         home = Path(self.env['HOME'])
         backup = home / '.devops-cli-backups' / backup_id
@@ -1351,7 +2680,7 @@ class ProjectDeployment(Deployment):
             result[name] = container
         return result
 
-    def running(self, containers, model, image_id=None):
+    def running(self, containers, model, image_id=None, allow_stopped=False, match_release=True):
         rows = model['Services']
         mismatch = set(containers or {}) ^ {row['Service'] for row in rows}
         if mismatch:
@@ -1360,7 +2689,7 @@ class ProjectDeployment(Deployment):
         for row in rows:
             name = row['Service']
             try:
-                result[name] = super().running(containers[name], row, row.get('ImageId'))
+                result[name] = super().running(containers[name], row, row.get('ImageId'), allow_stopped, match_release)
             except Rejected as failure:
                 raise Rejected(str(failure), [name])
         return result
@@ -1409,6 +2738,7 @@ class ProjectDeployment(Deployment):
         model = approved['Model']
         checks = {s['Service']: s for s in self.request['ProjectServices']}
         old = {s['Service']: s for s in approved['Previous'].get('Model', {}).get('Services', [])}
+        runtime_rows = {row['Service']: row for row in (self.runtime_model or model)['Services']}
         results = []
         verified_runtime = {}
         with self.lock():
@@ -1428,12 +2758,13 @@ class ProjectDeployment(Deployment):
                 results.append(result)
                 try:
                     container = containers.get(name)
-                    runtime = super().running(container, row, row['ImageId'])
+                    runtime = super().running(container, runtime_rows[name], row['ImageId'])
                     result.update(**runtime, LastVerified='Running with intended image')
                     prior = approved['Previous'].get('Runtime', {}).get(name, {})
                     if self.bind_content_changed(row, model) and prior:
                         require(prior['Container'] != runtime['Container'], 'BindConsumerNotRecreated')
-                    elif old.get(name, {}).get('ConfigDigest') == row['ConfigDigest'] and prior.get('ImageId') == row['ImageId']:
+                    elif (not prior.get('State') and old.get(name, {}).get('ConfigDigest') == row['ConfigDigest'] and
+                          prior.get('ImageId') == row['ImageId']):
                         require(prior == runtime, 'UnchangedContainerReplaced')
                     verified_runtime[name] = runtime
                     result['DockerHealth'] = self.docker_health(container, lambda: (self.container() or {}).get(name))
@@ -1455,7 +2786,7 @@ class ProjectDeployment(Deployment):
                 if name in verified_runtime:
                     try:
                         item = final.get(name)
-                        observed = super().running(item, row, row['ImageId'])
+                        observed = super().running(item, runtime_rows[name], row['ImageId'])
                         require(observed == verified_runtime[name], 'ServiceChangedDuringVerification')
                     except Rejected as failure:
                         verified_runtime.pop(name)
@@ -1466,7 +2797,8 @@ class ProjectDeployment(Deployment):
             if storage:
                 require(before == self.verify_storage(model, approved['Previous'], final), 'StorageStateChanged')
                 if len(verified_runtime) == len(model['Services']):
-                    self.pending.unlink()
+                    if not self.request.get('Recovery'):
+                        self.pending.unlink()
                     return dict(Services=results, StorageVerified=True, Storage=[dict(Service=row['Service'], **mount,
                                 Action=('Reused and verified' if mount['Source'] in approved['Previous'].get('VolumeState', {})
                                         else 'Verified'))
@@ -1497,7 +2829,8 @@ def same_user(channel):
 
 
 def session_client(request):
-    try:
+    @contextlib.contextmanager
+    def connect():
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
             address = session_address(request['Session'])
             deadline = time.monotonic() + (60 if request.get('StartingSession') else 3)
@@ -1510,6 +2843,16 @@ def session_client(request):
                         raise
                     time.sleep(0.1)
             same_user(channel)
+            yield channel
+
+    try:
+        if request.get('StartingSession'):
+            with connect() as channel:
+                channel.settimeout(20)
+                channel.sendall(sys.argv[1].encode('ascii') + b'\n')
+                with channel.makefile('rb') as response:
+                    require(response.readline(4) == b'OK\n', 'SudoSessionLost')
+        with connect() as channel:
             channel.sendall(serialized(request) + b'\n')
             if request['Action'] == 'inspect':
                 channel.sendall(read_source(request, sys.stdin.buffer))
@@ -1578,14 +2921,18 @@ def build_inputs_on_terminal():
         return dict(Status='InvalidBuildArguments', Published=False)
 
 
-def serve_session(baseline):
+def serve_session(baseline, bootstrap_listener=None):
     address = session_address(baseline['Session'])
-    fixed = ('Session', 'Token', 'Directory', 'Project', 'Service', 'Image', 'ExpectedUid', 'SudoSocket')
+    fixed = ('Session', 'Token', 'Directory', 'Project', 'Service', 'Image', 'ExpectedUid', 'SudoSocket', 'VerifyPendingRelease',
+             'Recovery', 'ManualRecovery', 'HealthPath', 'VersionPath', 'VersionHash')
     actions = ('inspect', 'preflight', 'confirm', 'build_inputs', 'prepare_build', 'build_image', 'verify_image', 'pull_image',
-               'backup_binds', 'prepare', 'apply', 'verify', 'observe', 'close')
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        listener.bind(address)
-        listener.listen(1)
+               'backup_binds', 'prepare', 'apply', 'verify', 'observe', 'pending_inspect', 'pending_apply',
+               'history_projects', 'history_inspect', 'history_apply', 'close')
+    with (contextlib.nullcontext(bootstrap_listener) if bootstrap_listener else
+          socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as listener:
+        if not bootstrap_listener:
+            listener.bind(address)
+            listener.listen(1)
         first = True
         while True:
             channel, _ = listener.accept()
@@ -1597,9 +2944,10 @@ def serve_session(baseline):
                         header = source.readline(MAX_FILE + 1)
                         require(len(header) <= MAX_FILE and header.endswith(b'\n'), 'SudoSessionLost')
                         request = json.loads(header)
-                        require(all(request[key] == baseline[key] for key in fixed) and
+                        require(all(request.get(key) == baseline.get(key) for key in fixed) and
                                 request.get('ProjectServices') == baseline.get('ProjectServices') and
-                                request['Action'] in actions and (not first or request['Action'] in ('inspect', 'close')),
+                                request['Action'] in actions and (not first or request['Action'] in
+                                ('inspect', 'pending_inspect', 'history_projects', 'history_inspect', 'close')),
                                 'SudoSessionLost')
                         if request['Action'] == 'confirm':
                             result = confirm_on_terminal()
@@ -1638,7 +2986,9 @@ def main(request):
         return session_client(request)
     require(not request.get('SudoSocket'), 'SudoSessionLost')
     require(request['Action'] in ('inspect', 'prepare_build', 'build_image', 'verify_image', 'pull_image', 'cleanup_build',
-                                 'backup_binds', 'prepare', 'apply', 'verify', 'observe', 'cleanup'), 'InvalidRequest')
+                                 'backup_binds', 'prepare', 'apply', 'verify', 'observe', 'cleanup',
+                                 'pending_inspect', 'pending_apply', 'history_projects', 'history_inspect',
+                                 'history_apply'), 'InvalidRequest')
     return execute(request, sys.stdin.buffer)
 
 
@@ -1648,6 +2998,17 @@ def execute(request, source, prompt_for_sudo=False):
     try:
         if action == 'inspect':
             result = deploy.inspect(read_source(request, source))
+        elif action in ('pending_inspect', 'pending_apply'):
+            result = deploy.pending_operation()
+        elif action == 'history_projects':
+            result = deploy.managed_projects(deploy.inspect_access(check_directory=False))
+        elif action in ('history_inspect', 'history_apply'):
+            result = deploy.historical_operation(deploy.inspect_access())
+        elif action == 'apply' and request.get('Recovery'):
+            result = deploy.transaction()
+        elif action in ('build_image', 'pull_image') and request.get('Recovery'):
+            with deploy.lock(project_only=True):
+                result = getattr(deploy, action)()
         else:
             result = getattr(deploy, action)()
         return dict(Status='OK', Published=deploy.published, OrdinaryAccess=deploy.ordinary_access,

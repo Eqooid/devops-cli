@@ -21,7 +21,8 @@
 | T25b | [Automated Image Preparation for Quick Deploy](user/quick-deploy.md#build-an-image-on-ubuntu) | Implemented with regression fixtures. Live v1 to v2 acceptance awaits owner approval. |
 | T25c | [Multi-service Compose deployment](user/quick-deploy.md#deploy-several-services-together) | Implemented. Disposable Ubuntu Docker acceptance pending. |
 | T25d | [Read-only project bind mounts and Compose-managed named volumes](user/quick-deploy.md#mount-project-files-and-persist-application-data) | Implemented. Disposable Ubuntu Docker worker acceptance passed. Live Windows SSH menu acceptance pending. |
-| T26 | Automatic rollback and recovery | Planned. |
+| T26 | [Verified Quick Deploy rollback and recovery](user/quick-deploy.md#review-rollback-before-approving-an-update) | Implemented. See the [T26 verification status](developer/testing.md#t26-post-deployment-verification-and-recovery). |
+| T26a | [Selectable deployment rollback and interrupted deploy recovery](user/quick-deploy.md#roll-back-to-a-selected-release) | Implemented. See the [T26a verification status](developer/testing.md#t26a-selectable-deployment-rollback). |
 
 See the [T15b implementation report](T15b-SSH-AGENT-MANAGEMENT.md) and the
 [T16 implementation report](T16-REMOTE-LOG-MANAGEMENT.md).
