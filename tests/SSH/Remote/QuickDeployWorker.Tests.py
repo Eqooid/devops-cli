@@ -81,6 +81,28 @@ class QuickDeployTests(unittest.TestCase):
             with self.assertRaisesRegex(worker.Rejected, 'DockerHealthFailed'):
                 deploy.verify_release({}, dict(Runtime=runtime), {'web': {'DockerHealthRequired': True}})
 
+    def test_interactive_progress_names_the_service_before_its_health_check(self):
+        request = dict(Directory='/srv/demo', Project='demo', Service='api', Token='test', ShowProgress=True)
+        deploy = worker.Deployment(request)
+        runtime = dict(Container='id', StartedAt='now', ImageId=IMAGE_ID)
+        containers = {'api': {'Id': 'id', 'State': {'Health': {'Status': 'healthy'}}}}
+        stderr, stdout = io.StringIO(), io.StringIO()
+
+        def health(*_args):
+            self.assertEqual(stderr.getvalue(), '  Checking api health\n' if request['ShowProgress'] else '')
+            self.assertEqual(stdout.getvalue(), '')
+            return 'healthy'
+
+        with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(stdout), \
+                patch.object(deploy, 'containers_by_service', return_value=containers), \
+                patch.object(worker.Deployment, 'running', return_value=runtime), \
+                patch.object(deploy, 'docker_health', side_effect=health):
+            for request['ShowProgress'] in (True, False):
+                stderr.seek(0)
+                stderr.truncate()
+                result = deploy.verify_release({'Image': 'fixture/api:v2'}, dict(Runtime=runtime), {'api': {}})
+                self.assertEqual(result['api']['DockerHealth'], 'healthy')
+
     def test_apply_rejects_an_update_without_rollback_before_touching_the_project(self):
         deploy = worker.Deployment(dict(Directory='/srv/demo', Project='demo', Service='web', Token='test', Recovery=True,
             Approved=dict(Previous=dict(Type='Update'), Rollback=dict(Status='MANUAL REQUIRED'))))
@@ -306,17 +328,21 @@ class QuickDeployTests(unittest.TestCase):
         recover.assert_called_once()
 
     def test_transaction_skips_invalid_backup_and_inspects_after_unconfirmed_apply(self):
-        for failure, published, expected in [('BackupContentMismatch', False, 'SKIPPED'),
-                                             ('ComposeUnconfirmed', True, 'MANUAL REQUIRED')]:
+        for failure, published, compose_published, expected in [
+                ('BackupContentMismatch', False, False, 'SKIPPED'),
+                ('StateUnverified', True, False, 'MANUAL REQUIRED'),
+                ('ComposeUnconfirmed', True, True, 'MANUAL REQUIRED')]:
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 deploy = worker.Deployment(dict(Directory=directory, Service='api', Token='fixture', Project='demo',
                     Approved=dict(Previous=dict(Type='Update'), Model={}, Rollback=dict(Status='READY'))))
                 deploy.published = published
+                deploy.compose_published = compose_published
                 with patch.object(deploy, 'lock', contextlib.nullcontext), patch.object(deploy, 'affected_services', return_value=['api']), \
                         patch.object(deploy, 'apply', side_effect=worker.Rejected(failure)), patch.object(deploy, 'recover') as recover, \
                         patch.object(deploy, 'observe', return_value={'ActiveFile': 'Approved'}) as inspect:
                     result = deploy.transaction()
                 self.assertEqual(result['Rollback']['Status'], expected)
+                self.assertEqual(result['ComposePublished'], compose_published)
                 recover.assert_not_called()
                 self.assertEqual(inspect.call_count, int(published))
                 self.assertEqual(result.get('Observation'), {'ActiveFile': 'Approved'} if published else None)
@@ -1590,25 +1616,40 @@ class QuickDeployTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'linux', 'requires a controlling Linux PTY')
     def test_confirmation_reads_the_controlling_terminal(self):
+        import fcntl
         import pty
         import signal
+        import struct
+        import termios
 
+        prompt = ('Apply rollback to release ' + 'a' * 32 +
+                  ' on fixture / customer-notifications-platform-production-release-candidate?')
         for answer, expected in ((b'YES\r', dict(Status='OK', Published=False, Approved=True)),
                                  (b'n\n', dict(Status='OK', Published=False, Approved=False)),
+                                 (b'd\n', dict(Status='OK', Published=False, Approved=False, Details=True)),
                                  (b'yes' + b' ' * 32 + b'no\n', dict(Status='OK', Published=False, Approved=False)),
                                  (b'\x03', dict(Status='OperatorCancelled', Published=False)),
                                  (None, dict(Status='ConfirmationTimedOut', Published=False))):
             with self.subTest(answer=answer):
                 pid, master = pty.fork()
                 if pid == 0:
+                    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+                    subprocess.run(['stty', '-echo', 'opost', 'onlcr', '-ocrnl'], check=True)
                     if answer is None:
                         wait_for_input = select.select
                         worker.select.select = lambda readers, writers, errors, _: wait_for_input(readers, writers, errors, 0.1)
-                    result = worker.confirm_on_terminal()
+                    result = worker.confirm_on_terminal(prompt, allow_details=True)
                     os._exit(0 if result == expected else 1)
                 try:
                     self.assertTrue(select.select([master], [], [], 5)[0])
-                    self.assertIn(b'Approve the displayed Quick Deploy', os.read(master, 1024))
+                    terminal_bytes = os.read(master, 1024)
+                    self.assertIn(b'\r\n', terminal_bytes)
+                    self.assertNotIn(b'\r\r\n', terminal_bytes)
+                    self.assertNotIn(b'\n', terminal_bytes.replace(b'\r\n', b''))
+                    visible = terminal_bytes.splitlines()
+                    self.assertGreater(len(visible), 1)
+                    self.assertTrue(all(len(line) < 80 for line in visible))
+                    self.assertEqual(b' '.join(b' '.join(visible).split()), (prompt + ' [y/N]').encode('ascii'))
                     if answer is not None:
                         os.write(master, answer)
                     status = os.waitpid(pid, 0)[1]

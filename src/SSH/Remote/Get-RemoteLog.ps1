@@ -144,7 +144,7 @@ function Invoke-RemoteLogInspection {
             else { $scriptParts += 'privileged=no', 'query_timeout=10s', 'journal_command=(journalctl)' }
             $scriptParts += Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'Logs/RemoteLogInspection.sh')
         }
-        elseif ($Sudo) { $scriptParts += 'stty -echo 2>/dev/null || exit 70' }
+        elseif ($Sudo) { $scriptParts += 'stty -echo opost onlcr -ocrnl 2>/dev/null || exit 70' }
         $scriptText = (($scriptParts + $Commands + "printf '\nDEVOPS_LOG_END\n'") -join "`n").Replace("`r", '')
         $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($scriptText))
         # Source the decoded code from its own descriptor, leaving SSH stdin free.

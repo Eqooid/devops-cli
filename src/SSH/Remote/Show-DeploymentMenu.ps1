@@ -7,8 +7,15 @@ function Read-DeploymentList {
 }
 
 function Read-DeploymentChoice {
-    param([string]$Prompt)
-    switch -Regex (Read-Host "$Prompt [y/n]") {
+    param([string]$Prompt, [switch]$DefaultNo, [int]$Width = $Host.UI.RawUI.WindowSize.Width)
+    $hint = if ($DefaultNo) { '[y/N]' } else { '[y/n]' }
+    if ($Width -lt 25) { $Width = 80 }
+    $inputPrompt = "$Prompt $hint"
+    if ($inputPrompt.Length + 2 -ge $Width) {
+        Write-DevOpsText $Prompt -Width $Width
+        $inputPrompt = "Approve $hint"
+    }
+    switch -Regex (Read-Host $inputPrompt) {
         '\A(?:y|yes)\z' { $true }
         '\A(?:n|no)\z' { $false }
         default { $null }
@@ -49,46 +56,158 @@ function Read-DeploymentPlan {
     $plan
 }
 
-function Show-DeploymentPreflight {
-    param($Report)
-    Write-Host "Target $($Report.HostAlias)"
-    Write-Host "Checked at $($Report.CheckedAtUtc.ToString('o'))"
-    $Report.Summary | Format-List | Out-Host
-    foreach ($check in $Report.Checks) {
-        $reason = ConvertTo-RemoteLogDisplayText $check.Reason 512
-        Write-Host "[$($check.Status)] $($check.Check) ($($check.Requirement), $($check.Verification), $($check.Effect))"
-        Write-Host "  $reason"
-        if ($check.Evidence.Observations.Scope) {
-            Write-Host "  $(ConvertTo-RemoteLogDisplayText $check.Evidence.Observations.Scope 512)"
-        }
-        if ($check.NextStep) { Write-Host "  $($check.NextStep)" }
+function Write-DeploymentField {
+    param([string]$Label, $Value, [int]$Width = $Host.UI.RawUI.WindowSize.Width, [switch]$Nested, [switch]$Literal)
+
+    $prefix = "${Label}: "
+    if ($Nested) { $prefix = '  ' + $prefix }
+    $text = [string]$Value
+    $keepValue = $Literal -or $text -notmatch '\s' -or $text -match '^(?:/|\\|[A-Za-z]:[\\/])'
+    Write-DevOpsText $text -Prefix $prefix -Literal:$keepValue -Width $Width
+}
+
+function Write-DeploymentFields {
+    param([System.Collections.IDictionary]$Fields, [switch]$Nested)
+
+    foreach ($entry in $Fields.GetEnumerator()) {
+        Write-DeploymentField $entry.Key $entry.Value -Nested:$Nested
     }
-    Write-Host $Report.Status
-    if ($Report.Blockers.Count) {
-        Write-Host 'Blockers'
-        foreach ($finding in $Report.Blockers) {
-            Write-Host "  $($finding.Check) - $(ConvertTo-RemoteLogDisplayText $finding.Reason 512)"
+}
+
+function Show-DeploymentIdentity {
+    param($Server, $Project, $Directory, $Release, $Result)
+
+    Write-DeploymentFields ([ordered]@{
+        'Server' = $Server
+        'Project' = $Project
+        'Deployment directory' = $Directory
+        'Release' = $Release
+        'Result' = $Result
+    })
+}
+
+function Show-DeploymentOutcomes {
+    param($Publication, $Completion, $Verification)
+
+    Write-DeploymentFields ([ordered]@{
+        'Compose publication' = $Publication
+        'Compose completion' = $Completion
+        'Workload verification' = $Verification
+    })
+}
+
+function Show-DeploymentServices {
+    param($Services, [switch]$Review, [switch]$Verified, [string]$Title = 'Services')
+
+    if (-not $Services) { return }
+    Show-DevOpsHeader $Title -Section
+    foreach ($service in $Services) {
+        if (-not $service) { continue }
+        Write-DeploymentFields ([ordered]@{
+            'Service' = $service.Service
+            'Docker health' = $service.DockerHealth
+            'Image reference' = $service.Image
+        }) -Nested
+        if ($Review) { Write-DeploymentField 'Reviewed image ID' $service.IntendedImageId -Nested }
+        elseif ($Verified -or $service.Status -ceq 'PASS') { Write-DeploymentField 'Verified image ID' $service.ImageId -Nested }
+        else { Write-DeploymentField 'Observed image ID' $service.ImageId -Nested }
+        Write-DeploymentFields ([ordered]@{
+            'HTTP health' = $service.Health.Status
+            'Health HTTP status' = $service.Health.HttpStatus
+            'HTTP version' = $service.Version.Status
+            'Version HTTP status' = $service.Version.HttpStatus
+            'State' = $service.State
+            'Check result' = $service.Status
+            'Reason' = $service.Reason
+            'Container' = $service.Container
+        }) -Nested
+        if ($Review) {
+            Write-DeploymentFields ([ordered]@{
+                'Current image' = $service.CurrentImage
+                'Current image ID' = $service.CurrentImageId
+                'Current container' = $service.CurrentContainer
+                'Container name' = $service.ContainerName
+                'Shared memory bytes' = $service.SharedMemoryBytes
+                'Image preparation' = $service.Action
+                'Build context' = $service.BuildContext
+                'Dockerfile' = $service.Dockerfile
+                'Build arguments' = $service.BuildArgs
+                'Build archive SHA256' = $service.BuildArchiveSHA256
+                'Change' = $service.Change
+                'Published ports' = $service.Bindings
+                'Probe port' = $service.ProbePort
+                'Health check' = $service.Health
+                'Version path' = $service.Version
+                'Version SHA256' = $service.VersionResponseSHA256
+            }) -Nested
         }
+    }
+}
+
+function Show-DeploymentStorage {
+    param($Storage)
+
+    if (-not $Storage) { return }
+    Show-DevOpsHeader 'Storage' -Section
+    foreach ($mount in $Storage) {
+        if (-not $mount) { continue }
+        Write-DeploymentFields ([ordered]@{
+            'Storage for service' = $mount.Service
+            'Mount type' = $mount.Type
+            'Source' = $mount.Source
+            'Container path' = $mount.Target
+            'Destination' = $mount.Destination
+            'Read only' = $mount.ReadOnly
+            'Action' = $mount.Action
+        }) -Nested
+    }
+}
+
+function Show-DeploymentPreflight {
+    param($Report, $Project, $Directory, [switch]$Section)
+
+    Show-DevOpsHeader 'Deployment Preflight' -Section:$Section
+    Show-DeploymentIdentity $Report.HostAlias $Project $Directory -Result $Report.Status
+    if ($Report.CheckedAtUtc) { Write-DeploymentField 'Checked at (UTC)' ($Report.CheckedAtUtc.ToString('o')) }
+    Write-DeploymentFields ([ordered]@{
+        'Mode' = $Report.Summary.Mode
+        'Deployment type' = $Report.Summary.Deployment
+        'Free bytes required' = $Report.Summary.MinimumFreeBytes
+        'Free inodes required' = $Report.Summary.MinimumFreeInodes
+    })
+    if ($Report.Checks) { Show-DevOpsHeader 'Readiness checks' -Section }
+    foreach ($check in $Report.Checks) {
+        $nextStep = $check.NextStep
+        if ($check.Effect -eq 'Blocker' -and -not $nextStep) {
+            $nextStep = 'Resolve this required check on the selected server, then rerun preflight.'
+        }
+        Write-DeploymentFields ([ordered]@{
+            'Check' = '{0} [{1}]' -f $check.Check, $check.Status
+            'Reason' = $check.Reason
+            'Scope' = $check.Evidence.Observations.Scope
+            'Next step' = $nextStep
+        }) -Nested
     }
 }
 
 function Show-DeploymentMenu {
     while ($true) {
-        $choice = Show-Menu -Title 'DEPLOYMENT MANAGEMENT' -Items @(
+        $choice = Show-Menu -Title 'Deployment Management' -Items @(
             'Quick Pre-Deployment Check', 'Validate Deployment Configuration', 'Quick Deploy', 'Manage Deployment Profiles',
             'Rollback Deployment'
         )
         if ($choice -eq 0) { return }
         if ($choice -eq 3) { Show-QuickDeployMenu; continue }
         if ($choice -eq 4) { Show-DeploymentProfileMenu; continue }
-        if ($choice -eq 5) { Invoke-DevOpsAction { Show-DeploymentRollback }; continue }
+        if ($choice -eq 5) { Invoke-DevOpsAction { Show-DeploymentRollback } -NoHeader; continue }
         if ($choice -notin @(1, 2)) { continue }
         Invoke-DevOpsAction {
             if ($choice -eq 1) {
                 $profile = Select-SSHProfile
                 if (-not $profile) { return }
                 $plan = Read-DeploymentPlan
-                Show-DeploymentPreflight (Invoke-DeploymentPreflight -HostAlias $profile.Alias -Plan $plan -InteractiveAuthentication)
+                Write-DevOpsMessage 'Checking deployment readiness' -Progress
+                Show-DeploymentPreflight (Invoke-DeploymentPreflight -HostAlias $profile.Alias -Plan $plan -InteractiveAuthentication) -Directory $plan.TargetDirectory -Section
             }
             else {
                 $validation = Test-DeploymentPlan (Read-DeploymentPlan)
@@ -99,7 +218,7 @@ function Show-DeploymentMenu {
                     }
                 }
             }
-        }
+        } -NoHeader
     }
 }
 
@@ -107,36 +226,103 @@ function Select-DeploymentRollbackRelease {
     param($History)
 
     $releases = @($History.Releases | Where-Object { $_ })
-    $pages = [Math]::Max(1, [Math]::Ceiling($releases.Count / 6))
-    $page = 1
+    $releaseIds = @($releases.ReleaseId)
+    $items = @($releases | ForEach-Object {
+        $availability = if ($_.Available) { 'Available' } else { "Unavailable ($($_.Reason))" }
+        if ($_.Active) { $availability = "Active / $availability" }
+        $time = if ($_.DeployedAt) { $_.DeployedAt } else { 'Time unknown' }
+        $shortId = Get-DeploymentIdPrefix $_.ReleaseId $releaseIds
+        "$availability  [$shortId]  $time  $($_.Label)"
+    })
+    $action = if ($History.CanVerify) { 'Verify Current Deployment' }
+    if (-not $items.Count -and -not $action) {
+        Write-DeploymentField 'Result' 'No verified releases are available for this project.'
+        return
+    }
+    $initialChoice = 1
     while ($true) {
-        $entries = @($releases | Select-Object -Skip (($page - 1) * 6) -First 6)
-        $items = @($entries | ForEach-Object {
-            $availability = if ($_.Available) { 'Available' } else { "Unavailable ($($_.Reason))" }
-            if ($_.Active) { $availability = "Active / $availability" }
-            $time = if ($_.DeployedAt) { $_.DeployedAt } else { 'Time unknown' }
-            "$availability  $time  $($_.Label) [$($_.ReleaseId.Substring(0, 8))]"
-        })
-        if ($page -gt 1) { $items += 'Previous Page' }
-        if ($page -lt $pages) { $items += 'Next Page' }
-        if ($History.CanVerify) { $items += 'Verify Current Deployment' }
-        if (-not $items.Count) { Write-Host 'No verified releases were found.'; return }
-        $choice = Show-Menu -Title "Page $page of $pages | SELECT ROLLBACK RELEASE" -Items $items
+        $choice = Show-Menu -Title 'SELECT ROLLBACK RELEASE' -Items $items -InitialChoice $initialChoice -ActionLabel $action
         if ($choice -eq 0) { return }
-        if ($choice -le $entries.Count) {
-            $entry = $entries[$choice - 1]
-            if ($entry.Available -eq $true) { return $entry.ReleaseId }
-            Write-Host $entry.Label
-            Write-Host (Get-QuickDeployReason $entry.Reason)
-            $null = Read-Host 'Press Enter to return to release history'
-            continue
-        }
-        switch ($items[$choice - 1]) {
-            'Previous Page' { $page-- }
-            'Next Page' { $page++ }
-            'Verify Current Deployment' { return 'verify' }
+        if ($action -and $choice -eq $releases.Count + 1) { return 'verify' }
+        $entry = $releases[$choice - 1]
+        if ($entry.Available -eq $true) { return $entry.ReleaseId }
+        Show-DevOpsHeader 'Release unavailable'
+        Write-DeploymentField 'Release' $entry.ReleaseId
+        Write-DeploymentField 'Images' $entry.Label
+        Write-DeploymentField 'Reason' (Get-QuickDeployReason $entry.Reason)
+        Write-DeploymentField 'Diagnostic code' $entry.Reason
+        $null = Read-Host 'Press Enter to return to release history'
+        $initialChoice = $choice
+    }
+}
+
+function Get-RollbackImageTag {
+    param([string]$Reference)
+
+    $repository = ($Reference -split '@', 2)[0]
+    if ($repository -cmatch ':([A-Za-z0-9_][A-Za-z0-9_.-]*)$') { $Matches[1] }
+}
+
+function Show-DeploymentRollbackReview {
+    param($Plan, $Target)
+
+    $arrow = [char]0x2192
+    $currentRelease = if ($Target.ShortCurrentRelease) { $Target.ShortCurrentRelease } else { 'Unknown' }
+    Show-DevOpsHeader 'Rollback review'
+    Show-DeploymentIdentity $Target.Server $Target.Project -Release "$currentRelease $arrow $($Target.ShortRelease)"
+    Write-DeploymentField 'Backup to restore' $Target.ShortBackup
+    if ($Plan.PreviousCompletionUnconfirmed) {
+        Write-DeploymentField 'Warning' 'The previous Compose run is unconfirmed. This rollback replaces its pending marker and keeps its recovery files.'
+    }
+    if ($Plan.Services) {
+        Show-DevOpsHeader 'Services' -Section
+        $digests = @(foreach ($service in $Plan.Services) {
+            $Plan.CurrentImages.$service -replace '^sha256:', ''
+            $Plan.Images.$service -replace '^sha256:', ''
+        })
+        foreach ($service in $Plan.Services) {
+            $before = Get-RollbackImageTag $Plan.CurrentImageReferences.$service
+            $after = Get-RollbackImageTag $Plan.SelectedImageReferences.$service
+            if (-not $before -or -not $after -or $before -ceq $after) {
+                $currentId = Get-DeploymentIdPrefix ($Plan.CurrentImages.$service -replace '^sha256:', '') $digests
+                $selectedId = Get-DeploymentIdPrefix ($Plan.Images.$service -replace '^sha256:', '') $digests
+                if ($currentId) { $before = $currentId }
+                if ($selectedId) { $after = $selectedId }
+            }
+            if (-not $before) { $before = 'Unknown' }
+            if (-not $after) { $after = 'Unknown' }
+            Write-DeploymentField $service "$before $arrow $after" -Nested
         }
     }
+    Write-DevOpsHostLine ''
+    Write-DevOpsText 'Enter d for full review details.'
+}
+
+function Show-DeploymentRollbackDetails {
+    param($Plan, $Target)
+
+    Show-DevOpsHeader 'Rollback details' -Section
+    Show-DeploymentIdentity $Target.Server $Target.Project $Target.Directory $Target.ReleaseId
+    Write-DeploymentFields ([ordered]@{
+        'Selected deployment (UTC)' = $Plan.DeployedAt
+        'Current release' = $Plan.CurrentReleaseId
+        'Current deployment (UTC)' = $Plan.CurrentDeployedAt
+        'Backup to restore' = $Target.BackupId
+        'Backup to create' = $Plan.BackupId
+        'Bind inputs to restore' = $Plan.RestoreBinds -join ', '
+        'Volumes to preserve' = $Plan.PreserveVolumes -join ', '
+    })
+    if ($Plan.Services) { Show-DevOpsHeader 'Service details' -Section }
+    foreach ($service in $Plan.Services) {
+        Write-DeploymentFields ([ordered]@{
+            'Service' = $service
+            'Current image' = $Plan.CurrentImageReferences.$service
+            'Current image ID' = $Plan.CurrentImages.$service
+            'Selected image' = $Plan.SelectedImageReferences.$service
+            'Selected image ID' = $Plan.Images.$service
+        }) -Nested
+    }
+    Write-DevOpsHostLine ''
 }
 
 function Show-DeploymentRollback {
@@ -144,46 +330,89 @@ function Show-DeploymentRollback {
     if (-not $profile) { return }
     $options = @{
         HostAlias = $profile.Alias
-        ApproveDockerSudo = { param($alias) Read-DeploymentChoice "Retry Docker access with sudo on $alias?" }
+        ApproveDockerSudo = { param($alias) Read-DeploymentChoice "Retry Docker access with sudo on ${alias}?" }
     }
+    Show-DevOpsHeader 'Rollback Deployment'
+    Write-DeploymentField 'Server' $profile.Alias
+    Write-DevOpsMessage 'Finding managed projects' -Progress
     $discovery = Invoke-QuickDeployHistory @options
     if ($discovery.Status -cne 'OK') {
-        Write-DevOpsMessage (Get-QuickDeployReason $discovery.Status) -Level WARN
+        Write-DeploymentField 'Result' 'Could not list deployment projects'
+        Write-DeploymentField 'Reason' (Get-QuickDeployReason $discovery.Status)
+        Write-DeploymentField 'Diagnostic code' $discovery.Status
+        Write-DeploymentField 'Next step' 'Check the server or SSH profile, then reopen Rollback Deployment.'
         return
     }
     $projects = @($discovery.Projects | Where-Object { $_ })
-    if (-not $projects.Count) { Write-Host 'No managed Compose projects were found on this host.'; return }
+    if (-not $projects.Count) {
+        Write-DeploymentField 'Result' 'No managed Compose projects found'
+        Write-DeploymentField 'Next step' 'Choose the server that hosts the deployment.'
+        return
+    }
     $choice = Show-Menu -Title 'SELECT MANAGED COMPOSE PROJECT' -Items @(
         $projects | ForEach-Object { "$($_.Project) ($($_.Directory))" })
     if ($choice -eq 0) { return }
     $project = $projects[$choice - 1]
-    $result = Invoke-QuickDeployHistory @options -Project $project -SelectRelease {
+    $selection = @{ ReleaseId = $null; Label = $null; Reviewed = $false }
+    $result = Invoke-QuickDeployHistory @options -Project $project -ShowProgress -ShowRollbackDetails {
+        param($plan, $target)
+        Show-DeploymentRollbackDetails $plan $target
+    } -SelectRelease {
         param($history)
-        Select-DeploymentRollbackRelease $history
-    } -ConfirmRollback {
-        param($plan, $terminal)
-        Write-Host "Rollback target $($profile.Alias) / $($project.Project) / $($project.Directory)"
-        $plan | Select-Object Current, CurrentReleaseId, CurrentImages, Selected, ReleaseId, DeployedAt, SelectedBackupId,
-            BackupId, Services, Images, RestoreBinds, PreserveVolumes | Format-List | Out-Host
-        if ($plan.PreviousCompletionUnconfirmed) {
-            Write-Host 'The previous Compose run has no confirmed completion receipt. Applying this rollback replaces its pending marker and retains the earlier recovery files.'
+        $releaseId = Select-DeploymentRollbackRelease $history
+        if ($releaseId -and $releaseId -cne 'verify') {
+            $selection.ReleaseId = $releaseId
+            $selection.Label = ($history.Releases | Where-Object ReleaseId -CEQ $releaseId).Label
         }
-        Write-Host 'Quick Deploy will back up and verify the active Compose file and bind sources, restore the selected configuration and listed bind sources, and recreate the listed services. Named-volume contents will be preserved.'
-        if ($terminal) { $true } else { Read-DeploymentChoice 'Apply this rollback?' }
+        $releaseId
+    } -ConfirmRollback {
+        param($plan, $terminal, $target)
+        $selection.Reviewed = $true
+        Show-DeploymentRollbackReview $plan $target
+        if ($terminal) { return $true }
+        do {
+            $answer = Read-Host "Apply rollback to $($target.ShortRelease)? [y/N]"
+            if ($answer -eq 'd') { Show-DeploymentRollbackDetails $plan $target }
+        } while ($answer -eq 'd')
+        $answer -match '\A(?:y|yes)\z'
     }
     if ($result.Status -ceq 'VerifyPending') {
         Show-QuickDeployPendingRecovery -Alias $profile.Alias -Project $project.Project -Directory $project.Directory -VerifyOnly
-    } elseif ($result.Status -ceq 'OperatorCancelled' -and $result.Published -ne $true) {
-        Write-Host 'Rollback canceled.'
-    } elseif ($result.Status -ceq 'OK') {
-        Write-DevOpsMessage "Rollback verified. Active release is $($result.Selected) ($($result.ReleaseId))." -Level OK
-        $result.Runtime | Format-Table Service, ImageId, DockerHealth -Wrap | Out-Host
-        if ($result.StageCleanup) { Write-Host 'Private staging cleanup could not be verified.' }
-    } else {
-        $reason = Get-QuickDeployReason $result.Status
-        if ($result.Changed) { $reason += " Affected services or inputs: $($result.Changed -join ', ')." }
-        Write-DevOpsMessage $reason -Level WARN
-        if ($result.Published -ne $false) { Write-Host 'Reopen Rollback Deployment or Recover Pending Deployment to inspect the target before making further changes.' }
+        return
+    }
+
+    $stoppedBeforeRestore = $result.Published -eq $false -or $result.RollbackStage -in 'Review','Confirmation'
+    $outcome = if ($result.Status -ceq 'OK') { 'Rollback verified' }
+        elseif ($result.Status -ceq 'OperatorCancelled' -and $result.Published -ne $true) { 'Rollback canceled' }
+        elseif ($stoppedBeforeRestore) { 'Rollback stopped before restoring the release' }
+        elseif ($result.Status -ceq 'ComposeUpFailed') { 'Rollback failed during Compose' }
+        elseif ($result.Status -in 'HttpHealthFailed','DockerHealthFailed') { 'Rollback health verification failed' }
+        else { 'Rollback outcome unknown' }
+    Show-DevOpsHeader 'Rollback Result' -Section:$selection.Reviewed
+    Show-DeploymentIdentity $profile.Alias $project.Project $project.Directory $selection.ReleaseId $outcome
+    if ($result.Status -ceq 'OK') {
+        Write-DeploymentField 'Backup ID' $result.BackupId
+        Show-DeploymentStagingCleanup $result.StageCleanup $result.StagingPath
+        Show-DeploymentServices $result.Runtime -Verified
+    } elseif ($outcome -ne 'Rollback canceled') {
+        $reason = if ($result.Status -in 'TransportUnverified','SshFailed','SudoSessionLost','InvalidRemoteOutput') {
+            if ($result.RollbackStage) { "The CLI could not confirm the $($result.RollbackStage.ToLowerInvariant()) reply from the server." }
+            else { 'The CLI could not confirm the rollback reply from the server.' }
+        } else { Get-QuickDeployReason $result.Status }
+        Write-DeploymentField 'Release images' $selection.Label -Literal
+        switch ($outcome) {
+            'Rollback outcome unknown' { Show-DeploymentOutcomes 'Unknown' 'Unknown' 'Unknown' }
+            'Rollback failed during Compose' { Show-DeploymentOutcomes 'Confirmed' 'Failed' 'Not completed' }
+            'Rollback health verification failed' { Show-DeploymentOutcomes 'Confirmed' 'Completed' 'Failed' }
+        }
+        Write-DeploymentField 'Reason' $reason
+        Write-DeploymentField 'Affected inputs' ($result.Changed -join ', ')
+        Write-DeploymentField 'Diagnostic code' $result.Status
+        if ($stoppedBeforeRestore) {
+            Write-DeploymentField 'Next step' 'Resolve the reported error, then reopen Rollback Deployment to review the release.'
+        } else {
+            Write-DeploymentField 'Next step' 'Inspect the active release in Rollback Deployment or Recover Pending Deployment before retrying.'
+        }
     }
 }
 
@@ -264,7 +493,9 @@ function Read-QuickDeployProbe {
         $port = $ports[$choice - 1]
         $plan.ProbePort = [string]$port.published
     }
-    Write-Host "Service $($plan.Service), image $($plan.Image), probe port $($port.published) -> $($port.target)/tcp."
+    Write-DeploymentField 'Service' $plan.Service
+    Write-DeploymentField 'Image reference' $plan.Image
+    Write-DeploymentField 'Probe port' "$($port.published) -> $($port.target)/tcp"
     $health = $Defaults.HealthPath
     if (-not $health) { $health = $model.Health.([string]$port.target) }
     $prompt = 'HTTP health path on the published port'
@@ -287,7 +518,8 @@ function Read-QuickDeployPlan {
 
     $path = Select-QuickDeploySource $Defaults.ComposeFile
     if (-not $path) { return }
-    Write-Host "Using $path as the only Compose file. Override files are disabled. A project .env file is used for interpolation when present."
+    Write-DeploymentField 'Compose file' $path
+    Write-DevOpsText 'A project .env file supplies interpolation when present. Overrides are disabled.'
     $project = $Defaults.Project
     if (-not $project) {
         $project = ([IO.DirectoryInfo]([IO.Path]::GetDirectoryName($path))).Name.ToLowerInvariant() -replace '[^a-z0-9_-]', ''
@@ -310,7 +542,7 @@ function Read-QuickDeployPlan {
     $plan.TargetDirectory = if ($FixedTarget) { $Defaults.TargetDirectory }
         else { Read-QuickDeployValue 'Canonical absolute Ubuntu deployment directory' $Defaults.TargetDirectory }
     if (-not ($EditBuildSettings -or $FixedTarget)) {
-        $recovery = Read-Host 'Recovery policy [Enter to require automatic rollback for updates, m to allow manual recovery]'
+        $recovery = Read-Host 'Update recovery [Enter for automatic rollback, m for manual]'
         $recovery = "$recovery".Trim()
         if ($recovery -eq 'm') { $plan.ManualRecovery = $true }
         elseif ($recovery) { throw 'Enter m for manual recovery or press Enter to require automatic rollback for updates.' }
@@ -341,8 +573,12 @@ function Read-QuickDeployPlan {
         if ($Defaults.BuildContext -and $Defaults.ComposeFile -eq $path -and
             ($Defaults.BuildContext -ne $settings.BuildContext -or $Defaults.Dockerfile -cne $settings.Dockerfile -or
              [string]$Defaults.BuildArgs -cne [string]$settings.BuildArgs)) {
-            Write-Host "Compose build: $($settings.BuildContext), $($settings.Dockerfile), $($settings.BuildArgs)"
-            Write-Host "Saved build: $($Defaults.BuildContext), $($Defaults.Dockerfile), $($Defaults.BuildArgs)"
+            Write-DeploymentField 'Compose build context' $settings.BuildContext
+            Write-DeploymentField 'Dockerfile' $settings.Dockerfile
+            Write-DeploymentField 'Build arguments' $settings.BuildArgs
+            Write-DeploymentField 'Saved build context' $Defaults.BuildContext
+            Write-DeploymentField 'Saved Dockerfile' $Defaults.Dockerfile
+            Write-DeploymentField 'Saved build arguments' $Defaults.BuildArgs
             $choice = Read-Host 'Use Compose build settings [Enter], saved build settings [s], or cancel [0]'
             if ($choice -eq 's') { $settings = Resolve-QuickDeployBuildSettings $Defaults }
             elseif ($choice) { return }
@@ -407,7 +643,7 @@ function Select-DeploymentProfileHost {
         Write-DevOpsMessage "$message." -Level WARN
     }
     if ($available -or $AllowUnavailable) {
-        if ($available) { Write-Host $message }
+        if ($available) { Write-DeploymentField 'Saved server' $Profile.HostAlias }
         if ((Read-DeploymentChoice 'Choose a different SSH host alias?') -ne $true) { return $Profile.HostAlias }
         return (Select-SSHProfile).Alias
     }
@@ -416,7 +652,7 @@ function Select-DeploymentProfileHost {
 
 function Show-QuickDeployMenu {
     while ($true) {
-        $choice = Show-Menu -Title 'QUICK DEPLOY' -Items @('Use Saved Profile', 'Enter Deployment Details', 'Recover Pending Deployment')
+        $choice = Show-Menu -Title 'Quick Deploy' -Items @('Use Saved Profile', 'Enter Deployment Details', 'Recover Pending Deployment')
         if ($choice -eq 0) { return }
         Invoke-DevOpsAction {
             if ($choice -eq 1) {
@@ -438,7 +674,7 @@ function Show-QuickDeployMenu {
                 }
             }
             elseif ($choice -eq 3) { Show-QuickDeployPendingRecovery }
-        }
+        } -NoHeader
     }
 }
 
@@ -476,40 +712,78 @@ function Show-QuickDeployPendingRecovery {
         }
     }
     if (-not $Project -or -not $Directory) { return }
+    $heading = if ($VerifyOnly) { 'Verify Running Release' } else { 'Recover Pending Deployment' }
+    Show-DevOpsHeader $heading
+    Show-DeploymentIdentity $Alias $Project $Directory
     $backup = if (-not $VerifyOnly) { Read-Host 'Previous Quick Deploy backup ID (Enter to look it up automatically)' }
-    $result = Invoke-QuickDeployPendingRecovery $Alias $Project $Directory $backup -ApproveDockerSudo {
+    $verification = @{ Blocked = $false }
+    Show-DevOpsHeader 'Progress' -Section
+    Write-DevOpsMessage 'Inspecting the pending deployment' -Progress
+    $result = Invoke-QuickDeployPendingRecovery $Alias $Project $Directory $backup -ShowProgress -ApproveDockerSudo {
         param($alias)
         Read-DeploymentChoice "Retry Docker inspection and recovery with sudo on $alias?"
     } -ConfirmRecovery {
         param($review, $terminal)
         if ($VerifyOnly -and $review.Disposition -cne 'UNLOCK') {
-            Write-Host 'Verification did not pass. Return to Rollback Deployment to select an eligible release, or use Quick Deploy to review a corrected release.'
+            $verification.Blocked = $true
             return $false
         }
-        $review | Select-Object -Property * -ExcludeProperty Review, Services | Format-List | Out-Host
-        $review.Services | Format-Table Service, State, Container, ImageId -Wrap | Out-Host
+        Show-DevOpsHeader 'Pending Deployment Review' -Section
+        Show-DeploymentIdentity $Alias $Project $Directory $review.Release
+        Write-DeploymentFields ([ordered]@{
+            'Backup ID' = $review.BackupId
+            'Active Compose SHA256' = $review.ComposeSHA256
+            'Affected services' = $review.AffectedServices -join ', '
+            'Bind inputs to restore' = $review.RestoreBinds -join ', '
+        })
         if ($review.Disposition -ceq 'RESTORE') {
-            Write-Host 'Restore the reviewed Compose archive and bind inputs, recreate the listed services, and verify the previous release.'
+            foreach ($service in $review.AffectedServices) {
+                Write-DeploymentField 'Service to restore' $service
+                Write-DeploymentField 'Reviewed image ID' $review.RestoreImages.$service
+            }
+            Write-DeploymentField 'Action' 'Restore the reviewed Compose archive and bind inputs, recreate the listed services, and verify the previous release.'
+            $operation = 'Restore'
         } else {
-            Write-Host 'The running release passed verification. Approval allows Quick Deploy to record that release and clear the pending marker.'
+            Write-DeploymentField 'Action' 'The running release passed verification. Approval records the release and clears the pending marker.'
+            $operation = 'ClearPending'
         }
-        if ($terminal) { $true } else { Read-DeploymentChoice 'Approve the displayed recovery action?' }
+        Show-DeploymentServices $review.Services
+        Write-Host ''
+        if ($terminal) { $true }
+        else { Read-DeploymentChoice (Get-QuickDeployApprovalPrompt $operation $Alias $Project) -DefaultNo }
     }
-    if ($result.Status -cne 'OK') {
-        Write-DevOpsMessage (Get-QuickDeployReason $result.Status) -Level WARN
-        if ($result.Status -cne 'OperatorCancelled') {
-            Write-Host 'Open Recover Pending Deployment again to inspect the current state before taking further action.'
+    $title = if ($VerifyOnly) { 'Release Verification Result' } else { 'Pending Deployment Result' }
+    Show-DevOpsHeader $title -Section
+    if ($verification.Blocked) {
+        Show-DeploymentIdentity $Alias $Project $Directory -Result 'Running release verification incomplete'
+        Write-DeploymentField 'Next step' 'Return to Rollback Deployment to select an eligible release, or use Quick Deploy to review a corrected release.'
+    } elseif ($result.Status -cne 'OK') {
+        if ($result.Status -ceq 'OperatorCancelled' -and $result.Published -ne $true) {
+            $status = if ($VerifyOnly) { 'Verification canceled' } else { 'Recovery canceled' }
+            Show-DeploymentIdentity $Alias $Project $Directory -Result $status
+        } else {
+            $status = if ($VerifyOnly) { 'Verification outcome unknown' } else { 'Recovery outcome unknown' }
+            Show-DeploymentIdentity $Alias $Project $Directory -Result $status
+            Write-DeploymentField 'Reason' (Get-QuickDeployReason $result.Status)
+            Write-DeploymentField 'Diagnostic code' $result.Status
+            Write-DeploymentField 'Next step' 'Open Recover Pending Deployment again to inspect the current state before retrying.'
         }
     } elseif ($result.Disposition -ceq 'VERIFIED') {
-        Write-DevOpsMessage 'Recovery verified. Quick Deploy is unlocked for this project.' -Level OK
-        if ($result.StageCleanup -ceq 'UNVERIFIED') { Write-Host 'Private staging cleanup could not be verified.' }
+        $status = if ($VerifyOnly) { 'Running release verified. Pending marker cleared.' }
+            else { 'Recovery verified. Pending marker cleared.' }
+        Show-DeploymentIdentity $Alias $Project $Directory $result.Release $status
+        Show-DeploymentStagingCleanup $result.StageCleanup $result.StagingPath
     } elseif ($result.Disposition -ceq 'NONE') {
-        Write-Host 'There is no pending deployment for this target.'
+        Show-DeploymentIdentity $Alias $Project $Directory -Result 'No pending deployment marker found'
     } else {
-        $result | Select-Object -Property * -ExcludeProperty Review, Services | Format-List | Out-Host
-        $result.Services | Format-List | Out-Host
-        Write-DevOpsMessage (Get-QuickDeployReason $result.Reason) -Level WARN
-        Write-Host 'The pending marker is still in place.'
+        Show-DeploymentIdentity $Alias $Project $Directory $result.Release 'Pending marker still present'
+        Write-DeploymentFields ([ordered]@{
+            'Backup ID' = $result.BackupId
+            'Active Compose SHA256' = $result.ComposeSHA256
+            'Reason' = Get-QuickDeployReason $result.Reason
+            'Diagnostic code' = $result.Reason
+        })
+        Show-DeploymentServices $result.Services
         if (-not $VerifyOnly -and $result.Reason -in 'RecoveryEvidenceUnavailable','PreviousChecksUnavailable','PreviousComposeUnverified') {
             if (-not $storeChecked) {
                 try { $store = Read-DeploymentProfileStore }
@@ -517,7 +791,7 @@ function Show-QuickDeployPendingRecovery {
             }
             Show-QuickDeployRecoveryReference $Alias $Project $Directory $store
         } else {
-            Write-Host 'Review the reported state and any retained backup before retrying.'
+            Write-DeploymentField 'Next step' 'Review the observed state and the retained backup before retrying.'
         }
     }
 }
@@ -533,13 +807,13 @@ function Show-QuickDeployRecoveryReference {
         $selected = $references[0]
         $reference = @{}
         foreach ($key in $selected.Plan.Keys) { $reference[$key] = $selected.Plan[$key] }
-        Write-Host "Verifying the running release using saved profile '$($selected.Name)'."
+        Write-DeploymentField 'Verification profile' $selected.Name
         Show-QuickDeployAction -HostAlias $Alias -Plan $reference -VerifyPendingRelease
         return
     }
     $choice = Show-Menu -Title 'RECOVERY EVIDENCE UNAVAILABLE' -Items @('Verify Known-Good Release')
     if ($choice -eq 1) {
-        Write-Host "Select your known-good Compose file and enter its probe expectations for $Project on $Alias."
+        Write-DevOpsText "Select the known-good Compose file and health checks for $Project on $Alias."
         $resolved = $null
         $reference = Read-QuickDeployPlan @{ Project = $Project; TargetDirectory = $Directory } -FixedTarget -ResolvedCompose ([ref]$resolved)
         if ($reference) {
@@ -552,6 +826,7 @@ function Save-QuickDeployProfile {
     param([string]$HostAlias, [hashtable]$Plan, $Store, $Profile)
 
     try {
+        Write-Host ''
         $prompt = if ($Profile) { "Save deployment inputs? [u] Update '$($Profile.Name)' / [n] New profile / Enter to skip" }
             else { 'Save deployment inputs as a new profile? [y/N]' }
         $choice = Read-Host $prompt
@@ -569,7 +844,7 @@ function Save-QuickDeployProfile {
         Write-DevOpsMessage "Saved deployment profile '$($record.Name)'." -Level OK
     }
     catch {
-        Write-DevOpsMessage "Deployment verified. Profile save failed. $($_.Exception.Message)" -Level WARN
+        Write-DevOpsMessage "Profile save failed. $($_.Exception.Message)" -Level WARN
     }
 }
 
@@ -582,15 +857,37 @@ function Show-DeploymentProfileMenu {
         Invoke-DevOpsAction {
             $store = Read-DeploymentProfileStore
             if ($choice -eq 1 -and $store.Profiles.Count) {
-                $store.Profiles | Sort-Object Name | Format-Table Name, HostAlias, @{ Label = 'Project'; Expression = { $_.Plan.Project } } -Wrap | Out-Host
+                Show-DevOpsHeader 'Saved Deployment Profiles'
+                foreach ($entry in ($store.Profiles | Sort-Object Name)) {
+                    Write-DeploymentField 'Profile' $entry.Name
+                    Show-DeploymentIdentity $entry.HostAlias $entry.Plan.Project $entry.Plan.TargetDirectory
+                }
                 return
             }
             $profile = Select-DeploymentProfile $store
             if (-not $profile) { return }
             switch ($choice) {
                 2 {
-                    Write-Host "Profile $($profile.Name) on SSH alias $($profile.HostAlias)"
-                    $profile.Plan | ConvertTo-Json | Write-Host
+                    Show-DevOpsHeader 'Deployment Profile'
+                    Write-DeploymentField 'Profile' $profile.Name
+                    Show-DeploymentIdentity $profile.HostAlias $profile.Plan.Project $profile.Plan.TargetDirectory
+                    Write-DeploymentFields ([ordered]@{
+                        'Compose file' = $profile.Plan.ComposeFile
+                        'Build context' = $profile.Plan.BuildContext
+                        'Dockerfile' = $profile.Plan.Dockerfile
+                        'Build arguments' = $profile.Plan.BuildArgs
+                        'Manual recovery' = $profile.Plan.ManualRecovery
+                    })
+                    if ($profile.Plan.ServiceProbes) {
+                        Show-DeploymentServices (ConvertFrom-Json $profile.Plan.ServiceProbes)
+                    } else {
+                        Write-DeploymentField 'Service' $profile.Plan.Service
+                        Write-DeploymentField 'Image reference' $profile.Plan.Image
+                        Write-DeploymentField 'Probe port' $profile.Plan.ProbePort
+                        Write-DeploymentField 'Health path' $profile.Plan.HealthPath
+                        Write-DeploymentField 'Version path' $profile.Plan.VersionPath
+                        Write-DeploymentField 'Expected version response' $profile.Plan.ExpectedVersion
+                    }
                 }
                 3 {
                     $alias = Select-DeploymentProfileHost $profile -AllowUnavailable
@@ -610,40 +907,252 @@ function Show-DeploymentProfileMenu {
                     Write-DevOpsMessage "Deleted deployment profile '$($profile.Name)'." -Level OK
                 }
             }
+        } -NoHeader
+    }
+}
+
+function Show-DeploymentStagingCleanup {
+    param($Status, $Path, [string]$Label = 'Staging cleanup')
+
+    if ($Status -notin 'UNVERIFIED','UNCONFIRMED') { return }
+    Write-DeploymentField $Label 'Unconfirmed. Check the staging location on the server for retained files.'
+    Write-DeploymentField 'Staging path' $Path
+}
+
+function Show-QuickDeployReview {
+    param($Preview, $Directory, [switch]$VerifyPendingRelease)
+
+    $title = if ($VerifyPendingRelease) { 'Running Release Review' } else { 'Quick Deploy Review' }
+    Show-DevOpsHeader $title -Section
+    $status = if ($Preview.ApprovalBlocked) { 'Approval blocked' }
+    Show-DeploymentIdentity $Preview.Target $Preview.Project $Directory $Preview.ReleaseId $status
+    Write-DeploymentFields ([ordered]@{
+        'Deployment type' = $Preview.Type
+        'Local Compose file' = $Preview.ComposeFile
+        'Environment file' = $Preview.EnvironmentFile
+        'Active Compose file' = $Preview.Destination
+        'Effective model SHA256' = $Preview.EffectiveModelHash
+        'Active Compose SHA256' = $Preview.ActiveComposeSHA256
+        'Effective service' = $Preview.EffectiveService
+        'Published ports' = $Preview.PublishedPorts
+        'Current image' = $Preview.PreviousVersion
+        'Current image ID' = $Preview.PreviousImageId
+        'Image preparation' = $Preview.ImageAction
+        'Build context' = $Preview.BuildContext
+        'Dockerfile' = $Preview.Dockerfile
+        'Build arguments' = $Preview.BuildArgs
+        'Staging file' = $Preview.Staging
+        'Probe origin' = $Preview.ProbeOrigin
+        'Health path' = $Preview.HealthPath
+        'Version path' = $Preview.VersionPath
+        'Docker mode' = $Preview.DockerMode
+        'Ordinary Docker access' = $Preview.OrdinaryDockerAccess
+        'Sudo Docker access' = $Preview.SudoDockerAccess
+        'Backup plan' = $Preview.Backup
+        'Rollback readiness' = $Preview.RollbackReadiness
+        'Rollback services' = $Preview.RollbackServices
+        'Prior Compose SHA256' = $Preview.PreviousComposeSHA256
+        'Rollback policy' = $(if (-not $Preview.ApprovalBlocked) { $Preview.RollbackPolicy })
+        'Action' = $Preview.Action
+    })
+    if ($Preview.Services) {
+        Show-DeploymentServices $Preview.Services -Review:(-not $VerifyPendingRelease) -Verified:$VerifyPendingRelease
+    } elseif ($Preview.Service) {
+        Show-DeploymentServices ([pscustomobject]@{
+            Service = $Preview.Service; Image = $Preview.IntendedVersion; IntendedImageId = $Preview.IntendedImageId
+        }) -Review
+    }
+    Show-DeploymentStorage $Preview.Storage
+}
+
+function Show-QuickDeployResult {
+    param($Report, $HostAlias, $Plan, [switch]$VerifyPendingRelease, [switch]$Section, [switch]$CanRecheck)
+
+    $title = 'Quick Deploy Result'
+    $status = switch ($Report.Status) {
+        BLOCKED { 'Deployment blocked' }
+        FAILED { 'Deployment failed' }
+        CANCELLED { 'Deployment canceled' }
+        UNVERIFIED { 'Deployment outcome unknown' }
+        default { $Report.Status }
+    }
+    if ($VerifyPendingRelease) {
+        $title = 'Release Verification Result'
+        if ($Report.Success) {
+            $status = if ($Report.PendingMarkerCleared) { 'Running release verified. Pending marker cleared.' }
+                else { 'Running release verified and recorded as the rollback baseline.' }
+        } elseif ($Report.Status -ceq 'CANCELLED') { $status = 'Verification canceled' }
+        else { $status = 'Release verification incomplete' }
+    } elseif ($Report.DeploymentOutcome -ceq 'VERIFIED') {
+        $status = 'Deployment verified'
+    }
+    Show-DevOpsHeader $title -Section:$Section
+    $releaseId = if ($Report.ReleaseId) { $Report.ReleaseId } else { $Report.AttemptedReleaseId }
+    Show-DeploymentIdentity $HostAlias $Plan.Project $Plan.TargetDirectory $releaseId $status
+
+    $reason = $Report.Reason
+    if ($Report.Stage -ceq 'Backup') {
+        switch -Wildcard ($reason) {
+            'T23b did not confirm*' { $reason = 'Backup creation or integrity is unconfirmed. Check the backup ID in Backup Management.' }
+            'Independent T23b verification*' { $reason = 'The backup was created, but its integrity check did not pass. Inspect it in Backup Management.' }
         }
+    }
+    $uncertainty = $Report.Uncertainty -replace 'Private staging cleanup is unconfirmed\.', ''
+    $nextStep = $null
+    if (-not $VerifyPendingRelease -and -not $Report.Success -and $Report.ComposeOutcome) {
+        $publication = if ($Report.ComposePublished -eq $true) { 'Confirmed' }
+            elseif ($Report.ComposePublished -eq $false) { 'Active Compose file unchanged by this attempt' }
+            else { 'Unknown' }
+        $completion = switch ($Report.ComposeOutcome) {
+            COMPLETED { 'Completed' }
+            FAILED { 'Failed' }
+            UNVERIFIED { 'Unknown' }
+            'NOT RUN' { 'Not run' }
+        }
+        $verification = if ($Report.DeploymentOutcome -ceq 'VERIFIED') { 'Passed' }
+            elseif ($Report.ComposeOutcome -ceq 'COMPLETED' -and $Report.Status -ceq 'FAILED') { 'Failed' }
+            elseif ($Report.ComposeOutcome -in 'UNVERIFIED','COMPLETED') { 'Unknown' }
+            else { 'Not completed' }
+        Show-DeploymentOutcomes $publication $completion $verification
+        if ($Report.Stage -ceq 'Apply' -and $Report.OutcomeCode -in 'TransportUnverified','SshFailed','SudoSessionLost','InvalidRemoteOutput') {
+            $reason = 'SSH returned no verified reply to the apply request.'
+            $nextStep = 'Inspect the active release and backup before retrying.'
+            $uncertainty = $null
+        } elseif ($Report.OutcomeCode -ceq 'ComposeUpFailed') {
+            $reason = 'Docker Compose returned an error.'
+            $nextStep = 'Check the affected services and any rollback result before retrying.'
+            $uncertainty = $null
+        } elseif ($Report.OutcomeCode -ceq 'ComposeUnconfirmed') {
+            $reason = 'The server did not confirm completion of Docker Compose.'
+            $nextStep = 'Inspect the active release and backup before retrying.'
+            $uncertainty = $null
+        } elseif ($Report.OutcomeCode -in 'HttpHealthFailed','DockerHealthFailed') {
+            $health = if ($Report.OutcomeCode -ceq 'HttpHealthFailed') { 'HTTP' } else { 'Docker' }
+            $affected = if ($Report.FailedServices) { $Report.FailedServices } else { $Report.Service }
+            $reason = "The $health health check failed for $affected."
+            $nextStep = 'Check the affected service logs before retrying.'
+        }
+    }
+    if ($CanRecheck) { $nextStep = 'Use Recheck to inspect this target before retrying.' }
+    switch -CaseSensitive ($Report.InspectionCode) {
+        StorageRecoveryRequired { $reason = 'A pending operation blocks this deployment.' }
+        OperationCompletionUnknown { $reason = 'Completion of the previous Compose run is unknown.' }
+        RecoveryStateAmbiguous { $reason = 'The server could not verify the active configuration, images, or mounts.' }
+    }
+    Write-DeploymentFields ([ordered]@{
+        'Reason' = $reason
+        'Next step' = $nextStep
+        'Stage' = $Report.Stage -creplace '(?<=[a-z])(?=[A-Z])', ' '
+        'Diagnostic code' = $(if ($Report.OutcomeCode) { $Report.OutcomeCode } elseif ($Report.InspectionCode -cne 'OK') { $Report.InspectionCode })
+        'Last verified' = $(if (-not $Report.Success -and $Report.LastVerified -ne 'None') {
+            $Report.LastVerified -replace '^T22 published the private staged copy$', 'Compose file uploaded to staging'
+        })
+        'Failed services' = $Report.FailedServices
+        'Changed fields' = $Report.ChangedFields -join ', '
+        'Backup status' = $(if ($Report.BackupStatus -ne 'NOT RUN') { $Report.BackupStatus })
+        'Backup ID' = $Report.BackupId
+        'Backup location' = $Report.BackupLocation
+        'Rollback result' = $(if ($Report.RollbackStatus -ne 'SKIPPED') { $Report.RollbackStatus })
+        'Rollback reason' = $Report.RollbackReason
+        'Recovery instructions' = $Report.RecoveryAction
+        'Uncertainty' = $uncertainty
+        'Retained staging file' = $(if (-not $Report.StageCleanup) { $Report.StagingPath })
+    })
+    Show-DeploymentStagingCleanup $Report.StageCleanup $Report.StagingPath
+    Show-DeploymentStagingCleanup $Report.BuildCleanupStatus $Report.BuildStagingPath 'Build staging cleanup'
+
+    $services = $Report.Services
+    if (-not $services -and $Report.Service) {
+        $services = [pscustomobject]@{
+            Service = $Report.Service; Image = $Report.RequestedVersion; ImageId = $Report.ObservedImageId
+            DockerHealth = $Report.DockerHealth; Health = $Report.Health; Version = $Report.Version
+        }
+    }
+    $verified = $Report.Success -and ($VerifyPendingRelease -or $Report.DeploymentOutcome -ceq 'VERIFIED')
+    Show-DeploymentServices $services -Verified:$verified
+    Show-DeploymentStorage $Report.Storage
+    if ($Report.Observation) {
+        Show-DevOpsHeader 'Observed state' -Section
+        Write-DeploymentFields ([ordered]@{
+            'Inspection status' = $(if ($Report.Observation.Status -cne 'OK') { $Report.Observation.Status })
+            'Active Compose file' = $Report.Observation.ActiveFile
+            'Container state' = $Report.Observation.Container
+            'Observed image ID' = $Report.Observation.ObservedImageId
+            'Pending marker' = $Report.Observation.StoragePending
+        })
+        if (-not $Report.Services) { Show-DeploymentServices $Report.Observation.Services }
+    }
+    if ($Report.RollbackRuntime) {
+        Show-DeploymentServices $Report.RollbackRuntime -Verified -Title 'Restored services'
+    }
+}
+
+function Show-QuickDeployRecheck {
+    param([string]$HostAlias, [string]$Project, [string]$Directory, [string]$BackupId)
+
+    Show-DevOpsHeader 'Deployment Recheck' -Section
+    Show-DeploymentIdentity $HostAlias $Project $Directory
+    Write-DevOpsMessage 'Inspecting the pending deployment' -Progress
+    $state = Invoke-QuickDeployPendingRecovery $HostAlias $Project $Directory $BackupId -InspectOnly -ApproveDockerSudo {
+        param($target)
+        Read-DeploymentChoice "Use sudo to inspect the pending operation on ${target}?" -DefaultNo
+    }
+    $status = if ($state.Status -cne 'OK') { 'Inspection incomplete' }
+        elseif ($state.Disposition -ceq 'NONE') { 'No pending deployment marker found' }
+        else { 'Pending deployment inspected' }
+    Write-DeploymentField 'Result' $status
+    Write-DeploymentField 'Release' $state.Release
+    if ($state.Status -cne 'OK') {
+        Write-DeploymentField 'Reason' (Get-QuickDeployReason $state.Status)
+        Write-DeploymentField 'Diagnostic code' $state.Status
+        Write-DeploymentField 'Next step' 'Open Recover Pending Deployment for this target to inspect it again.'
+    } elseif ($state.Disposition -ceq 'NONE') {
+        Write-DeploymentField 'Next step' 'Use Rollback Deployment to compare the active release with the requested release before retrying.'
+    } else {
+        if ($state.Reason) { Write-DeploymentField 'Reason' (Get-QuickDeployReason $state.Reason) }
+        Write-DeploymentFields ([ordered]@{
+            'Backup ID' = $state.BackupId
+            'Active Compose SHA256' = $state.ComposeSHA256
+            'Diagnostic code' = $state.Reason
+            'Next step' = 'Open Recover Pending Deployment to review any available recovery action.'
+        })
+        Show-DeploymentServices $state.Services
     }
 }
 
 function Show-QuickDeployAction {
     param([string]$HostAlias, [hashtable]$Plan, $Store, $Profile, $ResolvedCompose, [switch]$VerifyPendingRelease)
 
-    $result = Invoke-QuickDeploy -HostAlias $HostAlias -Plan $plan -ResolvedCompose $ResolvedCompose -InteractiveAuthentication -VerifyPendingRelease:$VerifyPendingRelease -PresentPreflight {
+    $title = if ($VerifyPendingRelease) { 'Verify Running Release' } else { 'Quick Deploy' }
+    Show-DevOpsHeader $title
+    Show-DeploymentIdentity $HostAlias $Plan.Project $Plan.TargetDirectory
+    $result = Invoke-QuickDeploy -HostAlias $HostAlias -Plan $Plan -ResolvedCompose $ResolvedCompose -InteractiveAuthentication -ShowProgress -VerifyPendingRelease:$VerifyPendingRelease -PresentPreflight {
         param($preflight)
-        Show-DeploymentPreflight $preflight
+        Show-DeploymentPreflight $preflight $Plan.Project $Plan.TargetDirectory -Section
     } -ApproveDockerSudo {
         param($target)
-        Write-Host "Docker access as the SSH account is restricted on $target. Ubuntu will prompt here if it needs your sudo password. Quick Deploy will ask separately before making deployment changes."
+        Write-DeploymentField 'Warning' "The SSH account on $target cannot access Docker. Ubuntu may ask for a sudo password. Deployment approval follows separately."
         $choice = Read-Host 'Retry Docker operations with sudo? [y/N]'
         if ($choice -match '\A(?:y|yes)\z') { $true }
         elseif ($choice -match '\A(?:n|no)\z') { $false }
     } -ConfirmDeployment {
         param($preview, [scriptblock]$readTerminalConfirmation)
-        $preview | Select-Object -Property * -ExcludeProperty Services, Storage | Format-List | Out-Host
-        if ($preview.Services) { $preview.Services | Format-List | Out-Host }
-        if ($preview.Storage) { $preview.Storage | Format-List | Out-Host }
+        Show-QuickDeployReview $preview $Plan.TargetDirectory -VerifyPendingRelease:$VerifyPendingRelease
         if ($preview.ApprovalBlocked) { return $false }
+        Write-Host ''
         if ($readTerminalConfirmation) { & $readTerminalConfirmation }
-        else { Read-DeploymentChoice 'Approve the displayed Quick Deploy and its remote writes?' }
-    }
-    $result | Select-Object -Property * -ExcludeProperty Preflight, Health, Version, Observation, Services, Storage, RollbackRuntime | Format-List | Out-Host
-    foreach ($name in @('Health', 'Version', 'Observation','Services','Storage','RollbackRuntime')) {
-        if ($result.$name) {
-            Write-Host $name
-            $result.$name | Format-List | Out-Host
+        else {
+            $prompt = if ($preview.ApprovalPrompt) { $preview.ApprovalPrompt }
+                else { Get-QuickDeployApprovalPrompt Deploy $HostAlias $Plan.Project }
+            Read-DeploymentChoice $prompt -DefaultNo
         }
     }
-    if ($VerifyPendingRelease) { return }
-    if ($result.InspectionCode -ceq 'RollbackNotReady' -and $result.RollbackReason -ceq 'PreviousChecksUnavailable') {
+    $blockedByPendingState = -not $VerifyPendingRelease -and
+        $result.InspectionCode -cin 'StorageRecoveryRequired','OperationCompletionUnknown','RecoveryStateAmbiguous'
+    $canRecheck = $result.Status -ceq 'UNVERIFIED' -or $blockedByPendingState
+    Show-QuickDeployResult $result $HostAlias $Plan -VerifyPendingRelease:$VerifyPendingRelease -Section -CanRecheck:$canRecheck
+    if (-not $VerifyPendingRelease -and $result.InspectionCode -ceq 'RollbackNotReady' -and
+        $result.RollbackReason -ceq 'PreviousChecksUnavailable') {
         if (-not $Store) {
             try { $Store = Read-DeploymentProfileStore }
             catch { Write-DevOpsMessage $_.Exception.Message -Level WARN }
@@ -651,16 +1160,26 @@ function Show-QuickDeployAction {
         Show-QuickDeployRecoveryReference $HostAlias $Plan.Project $Plan.TargetDirectory $Store
         return
     }
-    if ($result.InspectionCode -cin 'StorageRecoveryRequired','OperationCompletionUnknown','RecoveryStateAmbiguous') {
-        $choice = Show-Menu -Title 'DEPLOYMENT BLOCKED' -Items @('Recover This Project', 'Rollback Deployment')
+    if ($blockedByPendingState) {
+        Write-Host ''
+        $null = Read-Host 'Press Enter for recovery options'
+        $choice = Show-Menu -Title 'DEPLOYMENT BLOCKED' -Items @('Recover This Project', 'Rollback Deployment', 'Recheck')
         if ($choice -eq 1) {
             Show-QuickDeployPendingRecovery -Alias $HostAlias -Project $Plan.Project -Directory $Plan.TargetDirectory
         } elseif ($choice -eq 2) {
             Show-DeploymentRollback
+        } elseif ($choice -eq 3) {
+            Show-QuickDeployRecheck $HostAlias $Plan.Project $Plan.TargetDirectory $result.BackupId
         }
         return
     }
-    if ($result.Success -and $result.DeploymentOutcome -eq 'VERIFIED') {
+    if ($result.Status -ceq 'UNVERIFIED') {
+        Write-Host ''
+        if ((Read-DeploymentChoice 'Recheck this target (inspection only)?' -DefaultNo) -eq $true) {
+            Show-QuickDeployRecheck $HostAlias $Plan.Project $Plan.TargetDirectory $result.BackupId
+        }
+    }
+    if (-not $VerifyPendingRelease -and $result.Success -and $result.DeploymentOutcome -eq 'VERIFIED') {
         $savedInputs = $Plan.Clone()
         if ($result.BuildSettings) {
             $savedInputs.Remove('BuildArgs')

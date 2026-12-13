@@ -69,7 +69,7 @@ function Get-RemoteDocker {
     $script = "command -v python3 >/dev/null || exit 127`npython3 - $arguments <<'DEVOPS_DOCKER_PY'`n$worker`nDEVOPS_DOCKER_PY"
     $timeout = '40s'
     if ($SudoSocket) {
-        $script = "stty -echo </dev/tty || exit 70`n$script"
+        $script = "stty -echo opost onlcr -ocrnl </dev/tty || exit 70`n$script"
         $timeout = '--foreground --kill-after=3s 120s'
     }
     $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($script.Replace("`r`n", "`n")))

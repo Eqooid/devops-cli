@@ -258,12 +258,13 @@ Open **Deployment Management → Rollback Deployment**. Select the saved SSH
 server, managed Compose project and release. Release history shows the image
 references, UTC deployment time, availability and current release. Older
 records can show **Time unknown** when their deployment time was never saved.
-Releases with the same label keep separate IDs, shown in abbreviated form in
-the list and in full on the approval screen.
-Use **Up/Down** and **Enter**, or a displayed number, to select an item on
-the current page. **Page X of Y** shows your position in history.
-**Previous Page** and **Next Page** change pages. Press
-**Esc** or **0** to go back. Open an unavailable entry to read its reason.
+Releases with the same label keep separate IDs. The list shows abbreviated IDs.
+Enter **d** at the approval prompt to see the full ID in the review details.
+Use **Up/Down** and **Enter**, or a displayed number, to select a visible
+release. **Left/Right** changes pages and **Page X of Y** shows your position in
+history. Press **V** for **Verify Current Deployment** when the footer shows
+that action. Press **Esc** or **0** to go back. Open an unavailable entry to
+read its reason.
 Selecting a release opens the plan. Approve the plan separately to apply it.
 
 Verified releases are indexed on Ubuntu under

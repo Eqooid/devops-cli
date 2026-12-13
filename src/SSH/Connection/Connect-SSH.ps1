@@ -37,17 +37,19 @@ function Connect-SSH {
     if ($PrepareAuthentication) { Initialize-SSHAuthentication -HostAlias $Alias }
 
     # STEP 4: Open the interactive SSH session.
-    Write-Host "Connecting to '$Alias'..."
-    Write-Host "Press Ctrl+D or type 'exit' to disconnect."
+    Write-DevOpsHostLine "Connecting to '$Alias'..."
+    Write-DevOpsHostLine "Press Ctrl+D or type 'exit' to disconnect."
 
-    & $sshCommand.Source $Alias
-
-    # STEP 5: Check the SSH process exit code.
-    $exitCode = $LASTEXITCODE
+    $consoleState = @(Get-DevOpsConsoleState)
+    try {
+        & $sshCommand.Source $Alias
+        $exitCode = $LASTEXITCODE
+    }
+    finally { Restore-DevOpsConsoleState $consoleState }
 
     if ($exitCode -ne 0) {
         throw "SSH session exited with code $exitCode."
     }
 
-    Write-Host "SSH session closed."
+    Write-DevOpsHostLine "SSH session closed."
 }

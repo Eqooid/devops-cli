@@ -48,9 +48,11 @@ public class ServiceSSHProbe {
         Assert-MockCalled Invoke-SSHCommand -Times 0 -Exactly -Scope It
     }
     It 'inherits the console despite result capture when run in a terminal' {
+        Mock Restore-DevOpsConsoleState {}
         $null = Invoke-RemoteServiceAction work demo Stop
         $expected = 'stdin=' + [Console]::IsInputRedirected + ' stdout=' + [Console]::IsOutputRedirected
         [IO.File]::ReadAllText($script:probe + '.terminal') | Should Be $expected
+        Assert-MockCalled Restore-DevOpsConsoleState -Times 1 -Exactly -Scope It
     }
     It 'rejects invalid actions, names, injection, aliases and SSH daemon control before SSH' {
         { Invoke-RemoteServiceAction work demo Reload } | Should Throw

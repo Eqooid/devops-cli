@@ -206,9 +206,12 @@ function Invoke-SSHLogTerminal {
     param([string]$Executable, [string[]]$Arguments, [string]$OutputFile, [string]$ErrorFile, [int]$TimeoutSeconds = 150)
 
     # Watch for the fixed sudo prompt even when it arrives without a newline.
-    $process = Start-SSHInteractiveProcess -Executable $Executable -Arguments $Arguments -CaptureOutput
+    $consoleState = @(Get-DevOpsConsoleState)
+    $process = $null
     $writer = $null
+    $promptOnScreen = $false
     try {
+        $process = Start-SSHInteractiveProcess -Executable $Executable -Arguments $Arguments -CaptureOutput
         $writer = New-Object IO.StreamWriter($OutputFile, $false, [Text.Encoding]::UTF8)
         $stderr = $process.StandardError.ReadToEndAsync()
         $buffer = New-Object char[] 4096
@@ -237,8 +240,10 @@ function Invoke-SSHLogTerminal {
             foreach ($marker in [regex]::Matches($chunk, $terminalMarker)) {
                 if ($marker.Index + $marker.Length -le $tail.Length) { continue }
                 $name = $marker.Value.TrimEnd()
-                if ($name -eq 'DEVOPS_SUDO_PASSWORD:') { Write-Host 'Ubuntu sudo password: ' -NoNewline }
-                else { Write-Host "`n$($terminalMessages[$name])" }
+                if ($promptOnScreen) { Write-DevOpsHostLine '' }
+                $promptOnScreen = $name -eq 'DEVOPS_SUDO_PASSWORD:'
+                if ($promptOnScreen) { Write-DevOpsHostLine 'Ubuntu sudo password: ' -NoNewline }
+                else { Write-DevOpsHostLine $terminalMessages[$name] }
             }
             $tail = $chunk.Substring([Math]::Max(0, $chunk.Length - 64))
         }
@@ -247,8 +252,19 @@ function Invoke-SSHLogTerminal {
         return $process.ExitCode
     }
     finally {
-        if ($writer) { $writer.Dispose() }
-        if (-not $process.HasExited) { $process.Kill() }
-        $process.Dispose()
+        try {
+            if ($writer) { $writer.Dispose() }
+            if ($process) {
+                try {
+                    if (-not $process.HasExited) {
+                        $process.Kill()
+                        $null = $process.WaitForExit(5000)
+                    }
+                }
+                finally { $process.Dispose() }
+            }
+            if ($promptOnScreen) { Write-DevOpsHostLine '' }
+        }
+        finally { Restore-DevOpsConsoleState $consoleState }
     }
 }

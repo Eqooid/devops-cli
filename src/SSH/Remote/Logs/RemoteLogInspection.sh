@@ -4,7 +4,7 @@ scratch=$(mktemp -d) || exit 70
 trap 'rm -f -- "$scratch/data" "$scratch/error"; rmdir -- "$scratch"' EXIT
 if [[ $privileged == yes ]]; then
     # Keep the terminal for sudo and suppress echo even before its first prompt.
-    stty -echo 2>/dev/null || sudo_rejected=yes
+    stty -echo opost onlcr -ocrnl 2>/dev/null || sudo_rejected=yes
 fi
 
 emit() {

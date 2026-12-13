@@ -62,19 +62,21 @@ after bootstrap. TCP tests and local-only actions are excluded. See the
 [T15b design and audit](../T15b-SSH-AGENT-MANAGEMENT.md#central-authentication-design).
 
 Each menu uses a `while ($true)` loop and `switch` on the number returned by `Show-Menu`. Submenu
-`0` returns; main `0` returns from `Start-DevOpsCLI`. `Show-Menu` clears
-once on entry and repaints in place for navigation/resize. Invalid keys are ignored.
+`0` returns; main `0` returns from `Start-DevOpsCLI`. `Show-Menu` clears on
+entry and resize. Navigation redraws the changed rows. Invalid keys are ignored.
 
 `src/UI/Show-Menu.ps1` contains `Resolve-MenuKey`, a pure function accepting
-ConsoleKeyInfo, count and index, and returning Index plus Choice (-1 means keep
-reading, 0 means Back/Exit, positive values are one-based selections).
+ConsoleKeyInfo, count, index, and the current viewport. It returns the original
+Index plus Choice (-1 means keep reading, 0 means Back/Exit, and a positive
+item choice is the original one-based item number). An optional unnumbered
+action returns item count plus one.
 `Show-Menu` uses .NET Console.ReadKey with interception, restores cursor
 visibility in finally, and drains pending keys before text prompts resume.
 It rejects redirected/non-console use before changing console state. A short
-poll allows resize repaint without consuming CPU while idle. Long menus scroll.
-The main menu retains digits 1–9 for its first nine entries and uses arrows and
-Enter for Server Health at 10 and Network Diagnostics at 11. Submenus and the profile picker use arrows and
-Enter when they exceed nine choices.
+poll detects terminal resizes while the menu is idle. `Get-MenuViewport` gives
+each menu up to nine items per page and keeps the highlight visible in short
+terminals. The same viewport drives rendering and digit selection. Left/Right
+changes pages, while digit shortcuts apply only to visible rows.
 
 `src/UI/Write-DevOpsUI.ps1` holds headers, severity colors, configuration
 formatting and `Select-SSHProfile`. The selector uses one `Get-SSHConfig`

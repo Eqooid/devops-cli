@@ -319,12 +319,16 @@ public class LogSSHFixture {
         [IO.File]::ReadAllText($script:probe + '.terminal') | Should Be ([Console]::IsInputRedirected.ToString())
     }
     It 'shows Docker Setup start and APT progress before the native process exits' {
+        Mock Restore-DevOpsConsoleState {}
         Mock Write-Host { } -ParameterFilter { "$Object" -match 'Docker Setup started' }
         Mock Write-Host { [IO.File]::WriteAllText($script:probe + '.running', 'shown') } -ParameterFilter { "$Object" -match 'Refreshing system APT indexes' }
         $exitCode = Invoke-SSHLogTerminal -Executable $script:probe -Arguments 'setup-progress-fixture' `
             -OutputFile (Join-Path $TestDrive 'setup.stdout') -ErrorFile (Join-Path $TestDrive 'setup.stderr')
         $exitCode | Should Be 0
+        $rawOutput = [IO.File]::ReadAllText((Join-Path $TestDrive 'setup.stdout'))
+        $rawOutput | Should Be "`nDEVOPS_DOCKER_SETUP_STARTED`r`nDEVOPS_DOCKER_SETUP_REFRESHING`r`n"
         Assert-MockCalled Write-Host -Times 1 -Exactly -Scope It -ParameterFilter { "$Object" -match 'Docker Setup started' }
         Assert-MockCalled Write-Host -Times 1 -Exactly -Scope It -ParameterFilter { "$Object" -match 'Refreshing system APT indexes' }
+        Assert-MockCalled Restore-DevOpsConsoleState -Times 1 -Exactly -Scope It
     }
 }

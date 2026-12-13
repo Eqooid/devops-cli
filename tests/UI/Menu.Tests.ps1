@@ -73,16 +73,78 @@ Describe 'Menu key mapping' {
         { Resolve-MenuKey (New-TestMenuKey Enter) 4 -1 } | Should Throw
         { Resolve-MenuKey (New-TestMenuKey Enter) 4 4 } | Should Throw
     }
-    It 'disables digits on long menus but supports Enter on the tenth item' {
-        (Resolve-MenuKey (New-TestMenuKey D1 '1') 10 0).Choice | Should Be -1
-        (Resolve-MenuKey (New-TestMenuKey Enter) 10 9).Choice | Should Be 10
-        (Resolve-MenuKey (New-TestMenuKey D0 '0') 10 9).Choice | Should Be 0
+    It 'shows only the shortcuts available on four- and nine-item menus' {
+        foreach ($count in 4, 9) {
+            $view = Get-MenuViewport $count 1
+            $view.PageCount | Should Be 1
+            $items = @(1..$count | ForEach-Object { "Item $_" })
+            $lines = @(Get-MenuLines -Items $items -View $view -Index 1 -Width 80)
+            $lines[-1] | Should Be "1-$count Select"
+            $lines -match '^Page ' | Should BeNullOrEmpty
+        }
+        $unused = Resolve-MenuKey (New-TestMenuKey D5 '5') 4 1
+        $unused.Index | Should Be 1
+        $unused.Choice | Should Be -1
     }
-    It 'keeps main menu shortcuts with ten entries and selects item 10 with arrows' {
-        (Resolve-MenuKey (New-TestMenuKey D9 '9') 10 0 -Root).Choice | Should Be 9
-        $last = Resolve-MenuKey (New-TestMenuKey UpArrow) 10 0 -Root
-        (Resolve-MenuKey (New-TestMenuKey Enter) 10 $last.Index -Root).Choice | Should Be 10
-        (Resolve-MenuKey (New-TestMenuKey D0 '0') 10 $last.Index -Root).Choice | Should Be 0
+    It 'selects original items ten and eleven by digit or highlight on page two' {
+        $pageTwo = Resolve-MenuKey (New-TestMenuKey RightArrow) 11 3
+        $pageTwo.Index | Should Be 9
+        $pageTwo.Choice | Should Be -1
+        $view = Get-MenuViewport 11 $pageTwo.Index
+        $lines = @(Get-MenuLines -Items @(1..11 | ForEach-Object { "Item $_" }) -View $view -Index $pageTwo.Index -Width 80)
+        ($lines -ccontains '> [1] Item 10') | Should Be $true
+        ($lines -ccontains '  [2] Item 11') | Should Be $true
+        ($lines -ccontains 'Page 2 of 2 | Left/Right') | Should Be $true
+        $lines[-1] | Should Be '1-2 Select'
+        (Resolve-MenuKey (New-TestMenuKey D1 '1') 11 $pageTwo.Index $view).Choice | Should Be 10
+        (Resolve-MenuKey (New-TestMenuKey D2 '2') 11 $pageTwo.Index $view).Choice | Should Be 11
+        $down = Resolve-MenuKey (New-TestMenuKey DownArrow) 11 $pageTwo.Index $view
+        (Resolve-MenuKey (New-TestMenuKey Enter) 11 $down.Index $view).Choice | Should Be 11
+        $unused = Resolve-MenuKey (New-TestMenuKey D3 '3') 11 $down.Index $view
+        $unused.Index | Should Be $down.Index
+        $unused.Choice | Should Be -1
+    }
+    It 'keeps page boundaries and preserves Back or Exit on a sixteen-item menu' {
+        (Resolve-MenuKey (New-TestMenuKey LeftArrow) 16 3).Index | Should Be 3
+        (Resolve-MenuKey (New-TestMenuKey RightArrow) 16 3).Index | Should Be 9
+        (Resolve-MenuKey (New-TestMenuKey RightArrow) 16 13).Index | Should Be 13
+        $pageOne = Resolve-MenuKey (New-TestMenuKey LeftArrow) 16 13
+        $pageOne.Index | Should Be 0
+        $pageOne.Choice | Should Be -1
+        (Resolve-MenuKey (New-TestMenuKey D0 '0') 16 13).Choice | Should Be 0
+        (Resolve-MenuKey (New-TestMenuKey Escape) 16 0).Choice | Should Be 0
+        $items = @(1..16 | ForEach-Object { "Item $_" })
+        $view = Get-MenuViewport 16 13
+        (@(Get-MenuLines -Items $items -View $view -Index 13 -Width 80 -Root) -ccontains 'Up/Down Enter Esc/0 Exit') | Should Be $true
+        (@(Get-MenuLines -Items $items -View $view -Index 13 -Width 80) -ccontains 'Up/Down Enter Esc/0 Back') | Should Be $true
+    }
+    It 'only selects rows visible in a short viewport and keeps the highlighted item through resize' {
+        $items = @(1..11 | ForEach-Object { "Item $_" })
+        $view = Get-MenuViewport 11 0 -Rows 3
+        @(Get-MenuLines -Items $items -View $view -Index 0 -Width 80)[-1] | Should Be '1-3 Select'
+        $hidden = Resolve-MenuKey (New-TestMenuKey D9 '9') 11 0 $view
+        $hidden.Index | Should Be 0
+        $hidden.Choice | Should Be -1
+        $up = Resolve-MenuKey (New-TestMenuKey UpArrow) 11 0 $view
+        $view = Get-MenuViewport 11 $up.Index -Rows 3 -First $view.First
+        @(Get-MenuLines -Items $items -View $view -Index $up.Index -Width 80)[-1] | Should Be '7-9 Select'
+        (Resolve-MenuKey (New-TestMenuKey D9 '9') 11 $up.Index $view).Choice | Should Be 9
+        (Resolve-MenuKey (New-TestMenuKey D1 '1') 11 $up.Index $view).Choice | Should Be -1
+        $view = Get-MenuViewport 11 $up.Index -Rows 9 -First $view.First
+        $lines = @(Get-MenuLines -Items $items -View $view -Index $up.Index -Width 80)
+        $lines[-1] | Should Be '1-9 Select'
+        ($lines -ccontains '> [9] Item 9') | Should Be $true
+        (Resolve-MenuKey (New-TestMenuKey Enter) 11 $up.Index $view).Choice | Should Be 9
+    }
+    It 'keeps the unnumbered action available independently of releases and digits' {
+        $view = Get-MenuViewport 11 9
+        $items = @(1..11 | ForEach-Object { "Item $_" })
+        $lines = @(Get-MenuLines -Items $items -View $view -Index 9 -Width 80 -ActionLabel 'Verify Current Deployment' -ActionKey V)
+        $lines[-1] | Should Be '1-2 Select | V Verify Current Deployment'
+        (Resolve-MenuKey (New-TestMenuKey V 'v') 11 9 $view -ActionKey V).Choice | Should Be 12
+        (Resolve-MenuKey (New-TestMenuKey D3 '3') 11 9 $view -ActionKey V).Choice | Should Be -1
+        (Resolve-MenuKey (New-TestMenuKey V 'v') 0 -ActionKey V).Choice | Should Be 1
+        (Resolve-MenuKey (New-TestMenuKey Enter) 0 -ActionKey V).Choice | Should Be -1
     }
 }
 

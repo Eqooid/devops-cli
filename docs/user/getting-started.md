@@ -8,32 +8,32 @@ Start from the repository directory:
 .\devops.ps1
 ```
 
-The main menu displays:
+The first page of the main menu looks like this with descriptions omitted:
 
 ```text
-1. SSH Quick Setup
-2. SSH Configuration
-3. SSH Connection
-4. SSH Key Management
-5. Remote System Information
-6. Remote Service Management
-7. SSH Agent Management
-8. Remote Log Management
-9. Process Management
-10. Server Health
-11. Network Diagnostics
-12. Server Security Audit
-13. File Transfer
-14. Docker Management
-15. Backup Management
-16. Deployment Management
-0. Exit
+DevOps CLI
 
-Up/Down Navigate   Enter Select   Esc/0 Exit
+Main Menu
+
+> [1] SSH Quick Setup
+  [2] SSH Configuration
+  [3] SSH Connection
+  [4] SSH Key Management
+  [5] Remote System Information
+  [6] Remote Service Management
+  [7] SSH Agent Management
+  [8] Remote Log Management
+  [9] Process Management
+
+Page 1 of 2 | Left/Right
+Up/Down Enter Esc/0 Exit
+1-9 Select
 ```
 
-Use **Up/Down** (wrapping) and **Enter** in the main menu. Submenus and the
-profile picker show numeric shortcuts when they have up to nine choices.
+Use **Up/Down** to move within the page and **Enter** to select. **Left/Right**
+changes pages. Each page has up to nine items, with single-digit shortcuts for
+the rows currently visible. On the second page of the main menu, **1** selects
+Server Health and **7** selects Deployment Management.
 Each action finishes with **Press Enter to
 continue**. Invalid keys and out-of-range numbers are ignored.
 Menus repaint on selection changes and terminal resize. **Esc** or **0** returns; at the main menu either exits. Text fields and confirmations still require Enter.
@@ -42,8 +42,8 @@ Use Windows PowerShell 5.1 in Windows Terminal or a console PowerShell window,
 with unredirected input and output. ISE and non-console hosts cannot run the TUI.
 The minimum window size is 25 columns by 12 rows; smaller windows show an error.
 Long menu labels are shortened, descriptions are hidden below 80 columns, and
-long menus scroll with the highlight. Submenus and the profile picker use
-arrows and Enter when they contain more than nine choices. Esc/0 still returns.
+short windows scroll within the current page as you move the highlight. The
+footer shows the shortcuts you can use.
 Configurations use a wrapped
 table at 80 columns or wider and labeled records in narrower windows.
 ASCII controls avoid dependence on special fonts. Wide Unicode characters in
@@ -59,7 +59,8 @@ These steps require a real interactive terminal; automated unit tests do not
 establish that console rendering or physical keyboard behavior works.
 
 1. Run `.\devops.ps1`. Press Up at the first choice and Down at the last;
-   verify wrapping. Select each submenu with Enter, then return with Esc and 0.
+   verify wrapping within the page. Use Right to reach page 2 and Left to
+   return. Select a submenu with Enter, then return with Esc or 0.
 2. Open SSH Configuration with arrows and Enter. Press 9 and letters in the
    submenu and verify they do nothing. Press 1 to list existing configurations.
    Check all five fields at 100 and 60 columns, including long identity paths.
@@ -68,8 +69,9 @@ establish that console rendering or physical keyboard behavior works.
    verify the error and a usable cursor. Restart after enlarging the window.
 4. Dot-source the entry point and run
    `Show-Menu -Title 'Long list' -Items @(1..12 | ForEach-Object { "Item $_" })`.
-   Verify digits 1-9 do nothing, arrows scroll/wrap, Enter on item 10 returns
-   10, and Esc/0 returns 0.
+   Verify Right then 1 returns 10. At 80x12, verify 9 does nothing from the
+   first row, then scroll to item 9 and verify its shortcut works. Esc or 0
+   returns 0.
 5. Open Quick Setup, enter disposable target values, and cancel at both key
    menus with Esc/0. Verify no setup changes occur. At review, type `no` to
    cancel; verify the complete plan and remote authorized_keys notice appear.

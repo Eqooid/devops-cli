@@ -47,6 +47,11 @@ function Invoke-RemoteServiceAction {
     $linuxScript = @'
 set -e
 
+# Native sudo and systemctl output share the attached SSH terminal.
+if [[ -t 0 ]]; then
+    stty opost onlcr -ocrnl </dev/tty 2>/dev/null || :
+fi
+
 service_name="$1"
 operation="$2"
 
@@ -96,14 +101,9 @@ systemctl show "$service_name" \
     # bash -c reads code from an argument, leaving stdin available to the terminal.
     $remoteCommand = "script=`$(printf '%s' '$encodedScript' | base64 -d) && exec bash -c `"`$script`" -- '$service' '$operation'"
 
-    Write-Host ""
-    Write-Host "Connecting to $HostAlias..." `
-        -ForegroundColor Cyan
-
-    Write-Host "Ubuntu may request your sudo password." `
-        -ForegroundColor Yellow
-
-    Write-Host ""
+    Write-DevOpsHostLine "Connecting to ${HostAlias}..." -Color Cyan
+    Write-DevOpsHostLine "Ubuntu may request your sudo password." -Color Yellow
+    Write-DevOpsHostLine ''
 
     $ssh = Get-Command ssh -CommandType Application -ErrorAction Stop
     # The menu captures this function's output, hiding PTY password prompts with & ssh.
@@ -113,6 +113,7 @@ systemctl show "$service_name" \
         ('"' + $remoteCommand.Replace('"', '\"') + '"'))
     $errorFile = [IO.Path]::GetTempFileName()
     $process = $null
+    $consoleState = @(Get-DevOpsConsoleState)
     try {
         # Remote PTY prompts stay on stdout; OpenSSH reads local authentication from the console.
         $process = Start-Process -FilePath $ssh.Source -ArgumentList $sshArguments `
@@ -122,8 +123,11 @@ systemctl show "$service_name" \
         $sshError = [IO.File]::ReadAllText($errorFile)
     }
     finally {
-        if ($null -ne $process) { $process.Dispose() }
-        Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
+        try {
+            if ($null -ne $process) { $process.Dispose() }
+            Remove-Item -LiteralPath $errorFile -Force -ErrorAction SilentlyContinue
+        }
+        finally { Restore-DevOpsConsoleState $consoleState }
     }
 
     switch ($exitCode) {

@@ -99,7 +99,7 @@ foreach ($file in $scriptFiles) {
 
 # STEP 4: Define reusable UI functions.
 function Wait-DevOpsInput {
-    Write-Host ""
+    Write-DevOpsHostLine ''
     Read-Host "Press Enter to continue" | Out-Null
 }
 
@@ -107,20 +107,22 @@ function Wait-DevOpsInput {
 function Invoke-DevOpsAction {
     param(
         [Parameter(Mandatory = $true)]
-        [scriptblock]$Action
+        [scriptblock]$Action,
+        [switch]$NoHeader
     )
 
+    $consoleState = @(Get-DevOpsConsoleState)
     try {
         Clear-Host
-        Show-DevOpsHeader
+        if (-not $NoHeader) { Show-DevOpsHeader }
         & $Action
     }
     catch {
-        Write-Host ""
         Write-DevOpsMessage $_.Exception.Message -Level ERROR
         Write-Verbose ($_ | Out-String)
         Write-DevOpsMessage 'Technical details are available in $Error[0] when dot-sourced.'
     }
+    finally { Restore-DevOpsConsoleState $consoleState }
 
     Wait-DevOpsInput
 }
@@ -584,7 +586,7 @@ function Start-DevOpsCLI {
 
     while ($true) {
        $choice = Show-Menu `
-            -Title 'MAIN MENU' `
+            -Title 'Main Menu' `
             -Items @(
                 'SSH Quick Setup',
                 'SSH Configuration',
@@ -620,7 +622,7 @@ function Start-DevOpsCLI {
                 'Upload or download one file',
                 'Check Docker, Compose, and containers',
                 'Back up, verify, and test-restore selected files',
-                'Validate a deployment plan and check Ubuntu readiness'
+                'Check readiness, deploy, recover, or roll back'
             )
 
         switch ($choice) {

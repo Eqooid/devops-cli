@@ -20,7 +20,7 @@ function Invoke-RemoteDockerSetup {
         $script = @'
 export LC_ALL=C
 sudo_options=(-n)
-if [[ -t 0 ]] && stty -echo </dev/tty; then
+if [[ -t 0 ]] && stty -echo opost onlcr -ocrnl </dev/tty; then
     sudo_options=(-p DEVOPS_SUDO_PASSWORD:)
 fi
 worker=$(cat <<'DEVOPS_SETUP_PY'

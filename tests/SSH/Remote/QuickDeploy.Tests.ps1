@@ -3,49 +3,51 @@ $root = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSScriptRoot
 
 Describe 'Selectable deployment rollback' {
     It 'keeps stable IDs when navigating pages with duplicate labels and unavailable releases' {
-        $history = @{ Releases = @(1..8 | ForEach-Object {
+        $history = @{ Releases = @(1..11 | ForEach-Object {
             [pscustomobject]@{ ReleaseId = ('{0:x32}' -f $_); Label = 'web=fixture/demo:release'
-                DeployedAt = '2026-12-10T03:01:00Z'; Available = ($_ -ne 7); Reason = 'PreviousImageUnavailable' }
+                DeployedAt = '2026-12-10T03:01:00Z'; Available = ($_ -ne 10); Reason = 'PreviousImageUnavailable' }
         }) }
         $script:rollbackChoices = [Collections.Generic.Queue[int]]::new()
-        foreach ($choice in 7,1,3,7,2) { $script:rollbackChoices.Enqueue($choice) }
+        foreach ($choice in 10, 11) { $script:rollbackChoices.Enqueue($choice) }
         Mock Show-Menu { $script:rollbackChoices.Dequeue() }
         Mock Read-Host { '' }
-        Select-DeploymentRollbackRelease $history | Should Be $history.Releases[7].ReleaseId
-        Assert-MockCalled Show-Menu -Scope It -Times 2 -Exactly -ParameterFilter {
-            $Title -like 'Page 1 of 2*' -and $Items[-1] -eq 'Next Page'
+        Select-DeploymentRollbackRelease $history | Should Be $history.Releases[10].ReleaseId
+        Assert-MockCalled Show-Menu -Scope It -Times 1 -Exactly -ParameterFilter {
+            $Title -eq 'SELECT ROLLBACK RELEASE' -and $Items.Count -eq 11 -and $InitialChoice -eq 1
         }
-        Assert-MockCalled Show-Menu -Scope It -Times 3 -Exactly -ParameterFilter {
-            $Title -like 'Page 2 of 2*' -and $Items[-1] -eq 'Previous Page' -and
-                $Items[0] -like '*Unavailable (PreviousImageUnavailable)*'
+        Assert-MockCalled Show-Menu -Scope It -Times 1 -Exactly -ParameterFilter {
+            $Title -eq 'SELECT ROLLBACK RELEASE' -and $Items.Count -eq 11 -and $InitialChoice -eq 10 -and
+                $Items[9] -like '*Unavailable (PreviousImageUnavailable)*'
         }
     }
 
-    It 'reviews the exact page-two release from the main menu and releases sudo before local key input' {
+    It 'reviews the exact page-two release for each project and releases sudo before local key input' {
         $script:historyTerminalActive = $false
         $script:reviewedReleaseIds = [Collections.Generic.List[string]]::new()
         $script:historyActions = [Collections.Generic.List[string]]::new()
+        $script:detailsRequested = $false
         $script:menuKeys = [Collections.Generic.Queue[string]]::new()
         foreach ($keys in @(
-            'UpArrow,Enter', 'D5', 'D1', 'D1', 'UpArrow,Enter', 'DownArrow,DownArrow,UpArrow,Enter',
-            'D5', 'D1', 'D1', 'D7', 'UpArrow,Enter', 'D7', 'D3',
-            'D5', 'D1', 'D1', 'D7', 'Escape',
+            'RightArrow,D7', 'D5', 'D1', 'D1', 'RightArrow,D2',
+            'D5', 'D1', 'D2', 'RightArrow,DownArrow,Enter',
+            'D5', 'D1', 'D1', 'RightArrow,Escape',
             'D0', 'D0'
         )) { $script:menuKeys.Enqueue($keys) }
 
         Mock Clear-Host {}
         Mock Wait-DevOpsInput {}
         Mock Write-Host {}
+        Mock Show-DeploymentRollbackDetails {}
         Mock Get-SSHConfig { [pscustomobject]@{ Alias = 'fixture' } }
         Mock Initialize-SSHAuthentication {}
         Mock Read-DeploymentChoice { $true } -ParameterFilter { $Prompt -like 'Retry Docker access*' }
         Mock Show-Menu {
             if ($script:historyTerminalActive) { throw 'The SSH terminal still owns keyboard input.' }
-            $index = 0
+            $index = if ($InitialChoice) { $InitialChoice - 1 } else { 0 }
             foreach ($keyName in ($script:menuKeys.Dequeue() -split ',')) {
                 $character = if ($keyName -match '^D[0-9]$') { [char]$keyName[1] } else { [char]0 }
                 $key = [ConsoleKeyInfo]::new($character, [ConsoleKey]$keyName, $false, $false, $false)
-                $state = Resolve-MenuKey -Key $key -Count $Items.Count -Index $index -Root:$Root
+                $state = Resolve-MenuKey -Key $key -Count $Items.Count -Index $index
                 if ($state.Choice -ge 0) { return $state.Choice }
                 $index = $state.Index
             }
@@ -65,30 +67,47 @@ Describe 'Selectable deployment rollback' {
             if (-not $script:historyTerminalActive) { throw 'The sudo SSH terminal was not reopened.' }
             switch ($Request.Action) {
                 history_projects {
-                    [pscustomobject]@{ Status = 'OK'; Projects = @([pscustomobject]@{ Project = 'demo'; Directory = '/srv/demo' }) }
+                    [pscustomobject]@{ Status = 'OK'; Projects = @(
+                        [pscustomobject]@{ Project = 'demo'; Directory = '/srv/demo' }
+                        [pscustomobject]@{ Project = 'demo-two'; Directory = '/srv/demo-two' }
+                    ) }
                 }
                 history_inspect {
                     if ($Request.ReleaseId) {
-                        $script:reviewedReleaseIds.Add($Request.ReleaseId)
+                        $script:reviewedReleaseIds.Add("$($Request.Project)|$($Request.Directory)|$($Request.ReleaseId)")
                         return [pscustomobject]@{ Status = 'OK'; ReleaseId = $Request.ReleaseId; Review = 'b' * 64
+                            Project = $Request.Project; Directory = $Request.Directory
+                            SelectedBackupId = 'c' * 32
                             PreviousCompletionUnconfirmed = $true }
                     }
+                    $offset = if ($Request.Project -eq 'demo') { 32 } else { 64 }
                     [pscustomobject]@{ Status = 'OK'; Pending = $true; PreviousCompletionUnconfirmed = $true
-                        Releases = @(1..10 | ForEach-Object {
-                            [pscustomobject]@{ ReleaseId = ('{0:x8}{0:x24}' -f $_); Label = 'Repeated label'; Available = $true }
+                        Releases = @(1..11 | ForEach-Object {
+                            [pscustomobject]@{ ReleaseId = ('{0:x8}{0:x24}' -f ($offset + $_)); BackupId = 'c' * 32; Label = 'Repeated label'; Available = $true }
                         }) }
                 }
-                confirm { [pscustomobject]@{ Status = 'OK'; Approved = $false } }
+                confirm {
+                    if ($Request.ConfirmPrompt -cne "Apply rollback to $($Request.ReleaseId.Substring(0, 8))?" -or
+                        -not $Request.ConfirmDetails) {
+                        throw 'The sudo terminal received the wrong rollback prompt.'
+                    }
+                    if (-not $script:detailsRequested) {
+                        $script:detailsRequested = $true
+                        return [pscustomobject]@{ Status = 'OK'; Approved = $false; Details = $true }
+                    }
+                    [pscustomobject]@{ Status = 'OK'; Approved = $false }
+                }
                 default { throw "Unexpected history action: $($Request.Action)" }
             }
         }
 
         Start-DevOpsCLI
 
-        ($script:reviewedReleaseIds -join ',') | Should Be ('{0:x8}{0:x24},{1:x8}{1:x24}' -f 8, 9)
+        ($script:reviewedReleaseIds -join ',') | Should Be ('demo|/srv/demo|{0:x8}{0:x24},demo-two|/srv/demo-two|{1:x8}{1:x24}' -f 43, 75)
         $script:menuKeys.Count | Should Be 0
         $script:historyTerminalActive | Should Be $false
-        @($script:historyActions | Where-Object { $_ -ceq 'confirm' }).Count | Should Be 2
+        @($script:historyActions | Where-Object { $_ -ceq 'confirm' }).Count | Should Be 3
+        Assert-MockCalled Show-DeploymentRollbackDetails -Scope It -Times 1 -Exactly
         $script:historyActions -contains 'history_apply' | Should Be $false
     }
 
@@ -100,10 +119,11 @@ Describe 'Selectable deployment rollback' {
             if ($Request.Action -ceq 'history_apply') { throw 'Unexpected rollback' }
             if ($Request.ReleaseId) {
                 if ($Request.ReleaseId -cne $script:selectedRollback) { throw 'Wrong release ID' }
-                return [pscustomobject]@{ Status = 'OK'; ReleaseId = $Request.ReleaseId; Review = 'b' * 64 }
+                return [pscustomobject]@{ Status = 'OK'; Project = $Request.Project; Directory = $Request.Directory
+                    ReleaseId = $Request.ReleaseId; SelectedBackupId = 'c' * 32; Review = 'b' * 64 }
             }
             [pscustomobject]@{ Status = 'OK'; Releases = @([pscustomobject]@{
-                ReleaseId = $script:selectedRollback; Label = 'Repeated label'; Available = $true
+                ReleaseId = $script:selectedRollback; BackupId = 'c' * 32; Label = 'Repeated label'; Available = $true
             }) }
         }
         (Invoke-QuickDeployHistory selected $project -SelectRelease {} -ConfirmRollback {
@@ -119,11 +139,40 @@ Describe 'Selectable deployment rollback' {
         }
     }
 
+    It 'stops when the reviewed project, directory, or restore point differs from the selection' {
+        $project = [pscustomobject]@{ Project = 'demo'; Directory = '/srv/demo' }
+        $script:reviewId = 'a' * 32
+        $script:restoreId = 'b' * 32
+        Mock Initialize-SSHAuthentication {}
+        Mock Invoke-QuickDeployWorker {
+            if ($Request.Action -ne 'history_inspect') { throw "Unexpected action $($Request.Action)" }
+            if ($Request.ReleaseId) { return $script:reviewFrame }
+            [pscustomobject]@{ Status = 'OK'; Releases = @([pscustomobject]@{
+                ReleaseId = $script:reviewId; BackupId = $script:restoreId; Available = $true
+            }) }
+        }
+        $script:reviewFrame = [pscustomobject]@{ Status = 'OK'; Project = 'demo'; Directory = '/srv/demo'
+            ReleaseId = $script:reviewId; SelectedBackupId = $script:restoreId; Review = 'c' * 64 }
+        foreach ($mismatch in @{ Project = 'demoA'; Directory = '/srv/other'; ReleaseId = 'e' * 32; SelectedBackupId = 'd' * 32 }.GetEnumerator()) {
+            $original = $script:reviewFrame.($mismatch.Key)
+            $script:reviewFrame.($mismatch.Key) = $mismatch.Value
+            (Invoke-QuickDeployHistory selected $project -SelectRelease { $script:reviewId } -ConfirmRollback {
+                throw 'A different target reached confirmation'
+            }).Status | Should Be RollbackTargetChanged
+            $script:reviewFrame.($mismatch.Key) = $original
+        }
+        (Invoke-QuickDeployHistory selected $project -SelectRelease { $script:reviewId } -ConfirmRollback {
+            param($plan, $terminal, $target)
+            $target.Server = 'other'
+            $true
+        }).Status | Should Be RollbackTargetChanged
+    }
+
     It 'offers verification from rollback history without requesting or applying a restore plan' {
         $project = [pscustomobject]@{ Project = 'demo'; Directory = '/srv/demo' }
         Mock Initialize-SSHAuthentication {}
         Mock Invoke-QuickDeployWorker { [pscustomobject]@{ Status = 'OK'; Pending = $true; CanVerify = $true; Releases = @() } }
-        Mock Show-Menu { 1 } -ParameterFilter { $Items[0] -ceq 'Verify Current Deployment' }
+        Mock Show-Menu { 1 } -ParameterFilter { $ActionLabel -ceq 'Verify Current Deployment' -and $Items.Count -eq 0 }
         (Invoke-QuickDeployHistory selected $project -SelectRelease {
             param($history)
             Select-DeploymentRollbackRelease $history
@@ -139,6 +188,247 @@ Describe 'Selectable deployment rollback' {
         Assert-MockCalled Show-Menu -Scope It -Times 1 -Exactly -ParameterFilter {
             $Items.Count -eq 1 -and $Items[0] -like '*Active / Available*'
         }
+    }
+}
+
+Describe 'Deployment screen output' {
+    BeforeEach {
+        $script:screen = [Collections.Generic.List[string]]::new()
+        Mock Write-Host { $script:screen.Add([string]$Object) }
+        $script:displayPlan = @{ Project = 'demo'; TargetDirectory = '/srv/releases/demo' }
+    }
+
+    It 'keeps the three-service rollback review short and exposes full details on request' {
+        $oldId = '160e19ca' + ('a' * 24)
+        $selectedId = '160e19ca' + ('b' * 24)
+        $backupId = '26ebeb78' + ('e' * 24)
+        $target = [pscustomobject]@{
+            Server = 'ubuntu-dev'; Project = 'demo'; Directory = '/srv/demo'; ReleaseId = $selectedId; BackupId = $backupId
+            ShortCurrentRelease = Get-DeploymentIdPrefix $oldId @($oldId,$selectedId)
+            ShortRelease = Get-DeploymentIdPrefix $selectedId @($oldId,$selectedId)
+            ShortBackup = Get-DeploymentIdPrefix $backupId @($backupId)
+        }
+        $plan = [pscustomobject]@{
+            Services = @('api','web','worker'); CurrentReleaseId = $oldId; DeployedAt = '2026-12-10T03:01:00Z'
+            CurrentImageReferences = @{ api = 'fixture/api:v3'; web = 'fixture/web:v3'; worker = 'fixture/worker:stable' }
+            SelectedImageReferences = @{ api = 'fixture/api:v1'; web = 'fixture/web:v1'; worker = 'fixture/worker:stable' }
+            CurrentImages = @{ worker = 'sha256:11111111' + ('c' * 56) }
+            Images = @{ worker = 'sha256:11111111' + ('d' * 56) }
+        }
+        $arrow = [char]0x2192
+        Show-DeploymentRollbackReview $plan $target
+        ($script:screen -join "`n") | Should Be (@(
+            'Rollback review', 'Server: ubuntu-dev', 'Project: demo', "Release: 160e19caa $arrow 160e19cab",
+            'Backup to restore: 26ebeb78', '', 'Services', "  api: v3 $arrow v1", "  web: v3 $arrow v1",
+            "  worker: 11111111c $arrow 11111111d", '', 'Enter d for full review details.'
+        ) -join "`n")
+
+        $script:screen.Clear()
+        Show-DeploymentRollbackDetails $plan $target
+        $details = $script:screen -join "`n"
+        foreach ($value in $oldId,$selectedId,$backupId,'/srv/demo',$plan.Images.worker,$plan.DeployedAt,'fixture/api:v1') {
+            $details | Should Match ([regex]::Escape($value))
+        }
+    }
+
+    It 'keeps complete values inside the width at 80 and 120 columns' {
+        $path = '/srv/' + ('customer notifications/' * 8) + 'compose.yaml'
+        $image = 'registry.example.invalid/customer-notifications/backend@sha256:' + ('a' * 64)
+        foreach ($width in 80,120) {
+            foreach ($value in $path,$image) {
+                $script:screen.Clear()
+                Write-DeploymentField 'Long value' $value -Width $width
+                $script:screen[0] | Should Be 'Long value:'
+                @($script:screen | Where-Object { $_.Length -ge $width }).Count | Should Be 0
+                @($script:screen | Where-Object { $_ -match '\s$' }).Count | Should Be 0
+                (($script:screen | Select-Object -Skip 1 | ForEach-Object { $_.Substring(2) }) -join '') | Should Be $value
+            }
+        }
+        $script:screen.Clear()
+        Write-DeploymentField 'Optional value' $null
+        $script:screen.Count | Should Be 0
+    }
+
+    It 'prints a preflight blocker once with its next step' {
+        $check = New-DeploymentFinding 'Destination' $true FAIL 'Target is missing.' $null 'Choose the deployment directory.'
+        $report = Get-DeploymentReadiness fixture $null @($check) ([DateTimeOffset]::UtcNow)
+        Show-DeploymentPreflight $report demo /srv/demo
+        @($script:screen | Where-Object { $_ -match 'Target is missing' }).Count | Should Be 1
+        ($script:screen -join "`n") | Should Match 'Next step: Choose the deployment directory'
+    }
+
+    It 'uses compact labels, wraps prose between words, and adds one line between sections' {
+        Show-DevOpsHeader 'Quick Deploy'
+        Write-DeploymentField 'Server' 'ubuntu-dev'
+        $reason = ("The image was checked.`r`n    " + ('A usable backup remains for this project. ' * 3))
+        Write-DeploymentField 'Warning' $reason -Width 80
+        Show-DeploymentServices @(
+            [pscustomobject]@{ Service = 'api'; DockerHealth = 'healthy' }
+            [pscustomobject]@{ Service = 'web'; DockerHealth = 'healthy' }
+        )
+        $output = $script:screen -join "`n"
+        $output | Should Match '^Quick Deploy\nServer: ubuntu-dev\nWarning: The image'
+        $output | Should Match '\n\nServices\n  Service: api\n  Docker health: healthy\n  Service: web'
+        $output | Should Not Match '\n\n\n|\n +\n| +\n|: {2,}'
+        $warning = ($script:screen | Select-Object -Skip 2 -First 3) -join ' '
+        ($warning -replace '\s+', ' ').Trim() | Should Be ("Warning: " + ($reason -replace '\s+', ' ').Trim())
+    }
+
+    It 'wraps a long rollback approval while preserving the complete target and the default No' {
+        $targetProject = 'customer-notifications-platform-production-release-candidate'
+        $prompt = Get-QuickDeployApprovalPrompt Rollback 'ubuntu-dev' $targetProject ('a' * 32)
+        Mock Read-Host { '' } -ParameterFilter { $Prompt -ceq 'Approve [y/N]' }
+        (Read-DeploymentChoice $prompt -DefaultNo -Width 80) | Should BeNullOrEmpty
+        (($script:screen -join ' ') -replace '\s+', ' ').Trim() | Should Be $prompt
+        Assert-MockCalled Read-Host -Scope It -Times 1 -Exactly
+    }
+
+    It 'shows each release image and verified ID with Docker health' {
+        $webId = 'sha256:' + ('a' * 64)
+        $apiId = 'sha256:' + ('b' * 64)
+        $services = @(
+            [pscustomobject]@{ Service = 'web'; Image = 'fixture/web:v2'; ImageId = $webId; DockerHealth = 'healthy' }
+            [pscustomobject]@{ Service = 'api'; Image = 'fixture/api:v3'; ImageId = $apiId; DockerHealth = 'healthy' }
+        )
+        Show-QuickDeployResult ([pscustomobject]@{
+            Success = $true; DeploymentOutcome = 'VERIFIED'; ComposePublished = $true; ComposeOutcome = 'COMPLETED'
+            RequestedVersion = 'fixture/web:v2'; Services = $services
+        }) fixture $script:displayPlan
+        $output = $script:screen -join "`n"
+        foreach ($value in @('fixture/web:v2', 'fixture/api:v3', $webId, $apiId)) {
+            $output | Should Match ([regex]::Escape($value))
+        }
+        @($script:screen | Where-Object { $_ -match 'Docker health: healthy' }).Count | Should Be 2
+        $output | Should Not Match 'RequestedVersion'
+    }
+
+    It 'distinguishes a lost apply reply, a Compose error, and a failed health check' {
+        foreach ($case in @(
+            @{ Stage = 'Apply'; Code = 'TransportUnverified'; Published = $null; Compose = 'UNVERIFIED'; Status = 'UNVERIFIED'
+                Reason = 'no verified reply to the apply request'; Publication = 'Unknown'; Workload = 'Unknown' }
+            @{ Stage = 'Apply'; Code = 'ComposeUpFailed'; Published = $true; Compose = 'FAILED'; Status = 'FAILED'
+                Reason = 'Docker Compose returned an error'; Publication = 'Confirmed'; Workload = 'Not completed' }
+            @{ Stage = 'Health'; Code = 'HttpHealthFailed'; Published = $true; Compose = 'COMPLETED'; Status = 'FAILED'
+                Reason = 'HTTP health check failed for web'; Publication = 'Confirmed'; Workload = 'Failed' }
+        )) {
+            $script:screen.Clear()
+            $report = [pscustomobject]@{
+                Stage = $case.Stage; OutcomeCode = $case.Code; ComposePublished = $case.Published
+                ComposeOutcome = $case.Compose; Status = $case.Status; Service = 'web'
+            }
+            Show-QuickDeployResult $report fixture $script:displayPlan
+            $output = $script:screen -join "`n"
+            $output | Should Match $case.Reason
+            $output | Should Match "Compose publication: $($case.Publication)"
+            $output | Should Match "Workload verification: $($case.Workload)"
+            $output | Should Not Match 'Recheck'
+        }
+    }
+
+    It 'reports verification-only success and mentions a cleared marker only when confirmed' {
+        $report = [pscustomobject]@{
+            Success = $true; Status = 'SUCCESS'; DeploymentOutcome = 'NOT STARTED'; PendingMarkerCleared = $false
+        }
+        Show-QuickDeployResult $report fixture $script:displayPlan -VerifyPendingRelease
+        $output = $script:screen -join "`n"
+        $output | Should Match 'recorded as the rollback baseline'
+        $output | Should Not Match 'Pending marker cleared|NOT STARTED|Compose completion'
+
+        $script:screen.Clear()
+        $report.PendingMarkerCleared = $true
+        Show-QuickDeployResult $report fixture $script:displayPlan -VerifyPendingRelease
+        ($script:screen -join "`n") | Should Match 'Running release verified\. Pending marker cleared\.'
+    }
+
+    It 'keeps the rollback target and release after a lost reply and shows health on success' {
+        $script:releaseId = 'a' * 32
+        $script:rollbackReviewDropped = $false
+        $script:rollbackApplyCalls = 0
+        Mock Select-SSHProfile { [pscustomobject]@{ Alias = 'fixture' } }
+        Mock Show-Menu { 1 }
+        Mock Read-Host { 'y' }
+        Mock Initialize-SSHAuthentication {}
+        Mock Invoke-QuickDeployWorker {
+            switch ($Request.Action) {
+                history_projects {
+                    [pscustomobject]@{ Status = 'OK'; Projects = @([pscustomobject]@{ Project = 'demo'; Directory = '/srv/releases/demo' }) }
+                }
+                history_inspect {
+                    if ($Request.ReleaseId) {
+                        if ($script:rollbackReviewDropped) {
+                            return [pscustomobject]@{ Status = 'TransportUnverified'; Published = $null }
+                        }
+                        [pscustomobject]@{ Status = 'OK'; Project = $Request.Project; Directory = $Request.Directory
+                            ReleaseId = $script:releaseId; SelectedBackupId = 'c' * 32; Review = 'b' * 64 }
+                    } else {
+                        $release = [pscustomobject]@{ ReleaseId = $script:releaseId; BackupId = 'c' * 32; Label = 'fixture/web:v1'; Available = $true }
+                        [pscustomobject]@{ Status = 'OK'; Releases = @($release) }
+                    }
+                }
+                history_apply {
+                    $script:rollbackApplyCalls++
+                    $script:rollbackResult
+                }
+                default { throw "Unexpected action $($Request.Action)" }
+            }
+        }
+
+        $script:rollbackResult = [pscustomobject]@{ Status = 'TransportUnverified'; Published = $null }
+        Show-DeploymentRollback
+        $result = ($script:screen -join "`n") -split 'Rollback Result' | Select-Object -Last 1
+        $result | Should Match 'Server: fixture'
+        $result | Should Match 'Project: demo'
+        $result | Should Match 'Deployment directory: /srv/releases/demo'
+        $result | Should Match "Release: $script:releaseId"
+        $result | Should Match 'Rollback outcome unknown'
+        Assert-MockCalled Read-Host -Scope It -Times 1 -Exactly -ParameterFilter {
+            $Prompt -ceq 'Apply rollback to aaaaaaaa? [y/N]'
+        }
+
+        $script:screen.Clear()
+        $script:rollbackResult = [pscustomobject]@{
+            Status = 'OK'; StageCleanup = 'UNVERIFIED'; StagingPath = '/srv/releases/demo/.staging'
+            Runtime = @([pscustomobject]@{ Service = 'web'; ImageId = 'sha256:' + ('a' * 64); DockerHealth = 'healthy' })
+        }
+        Show-DeploymentRollback
+        $output = $script:screen -join "`n"
+        $output | Should Match 'Rollback verified'
+        $output | Should Match 'Docker health: healthy'
+        $output | Should Match '/srv/releases/demo/\.staging'
+
+        $script:screen.Clear()
+        $script:rollbackReviewDropped = $true
+        Show-DeploymentRollback
+        $output = $script:screen -join "`n"
+        $output | Should Match "Release: $script:releaseId"
+        $output | Should Match 'Rollback stopped before restoring the release'
+        $script:rollbackApplyCalls | Should Be 2
+    }
+
+    It 'rechecks the exact uncertain deployment through inspection only' {
+        $script:backupId = 'c' * 32
+        Mock Invoke-QuickDeploy {
+            [pscustomobject]@{
+                Status = 'UNVERIFIED'; Stage = 'Apply'; BackupId = $script:backupId
+                ComposeOutcome = 'UNVERIFIED'; OutcomeCode = 'TransportUnverified'
+            }
+        }
+        Mock Read-Host { 'y' } -ParameterFilter { $Prompt -ceq 'Recheck this target (inspection only)? [y/N]' }
+        Mock Initialize-SSHAuthentication {}
+        Mock Invoke-QuickDeployWorker {
+            if ($Request.Action -ne 'pending_inspect') { throw "Unexpected action $($Request.Action)" }
+            [pscustomobject]@{ Status = 'OK'; Disposition = 'UNLOCK'; Review = 'b' * 64 }
+        }
+
+        Show-QuickDeployAction fixture $script:displayPlan
+        Assert-MockCalled Invoke-QuickDeployWorker -Scope It -Times 1 -Exactly -ParameterFilter {
+            $HostAlias -ceq 'fixture' -and $Request.Project -ceq 'demo' -and $Request.Directory -ceq '/srv/releases/demo' -and
+                $Request.BackupId -ceq $script:backupId -and $Request.Action -ceq 'pending_inspect'
+        }
+        Assert-MockCalled Invoke-QuickDeployWorker -Scope It -Times 1 -Exactly
+        $output = $script:screen -join "`n"
+        $output | Should Match 'Pending deployment inspected'
+        $output | Should Not Match 'Pending marker cleared'
     }
 }
 
@@ -872,8 +1162,20 @@ Describe 'Quick Deploy orchestration' {
         $result.BackupVerified | Should Be $true
         ($script:steps -join ',') | Should Be 'inspect,inspect,preflight,sudo checks,confirm,inspect,Create,Verify,prepare,upload,apply,verify,cleanup'
         $script:workerSessions.Contains('confirm:one-session') | Should Be $true
-        Assert-MockCalled Write-DevOpsMessage -Scope It -Times 1 -Exactly -ParameterFilter { $Message -like 'Deployment approval accepted*' }
-        Assert-MockCalled Write-DevOpsMessage -Scope It -Times 1 -Exactly -ParameterFilter { $Message -like 'Creating and verifying backup*' }
+        Assert-MockCalled Write-DevOpsMessage -Scope It -Times 1 -Exactly -ParameterFilter { $Message -eq 'Validating the approved plan' }
+        Assert-MockCalled Write-DevOpsMessage -Scope It -Times 1 -Exactly -ParameterFilter { $Message -eq 'Creating and verifying the backup' }
+    }
+
+    It 'prints backup and staging progress at the corresponding workflow boundaries' {
+        $script:type = 'Update'
+        Mock Write-DevOpsMessage {
+            if ($Progress) { $script:steps.Add($Message) }
+        }
+        Mock Show-DevOpsHeader {}
+
+        $result = Invoke-QuickDeploy selected $script:quickPlan $script:approve -ShowProgress
+        $result.Success | Should Be $true
+        ($script:steps -join ',') | Should Match 'Create,Verify,Backup verified,prepare,Uploading the reviewed Compose file,upload,Checking the staged deployment,apply,verify'
     }
 
     It 'stops on No, cancellation, or timeout and reports a lost approval reply as uncertain' {
@@ -1150,7 +1452,7 @@ Describe 'Quick Deploy orchestration' {
                 'HTTP health*' { $script:quickPlan.HealthPath }
                 'HTTP version*' { '' }
                 'Retry Docker operations*' { $script:steps.Add('sudo menu'); 'yes' }
-                'Approve the displayed Quick Deploy*' { throw 'PowerShell must leave console input to OpenSSH.' }
+                'Apply Quick Deploy to *' { throw 'PowerShell must leave console input to OpenSSH.' }
             }
         }
         Start-DevOpsCLI
@@ -1196,7 +1498,7 @@ Describe 'Quick Deploy orchestration' {
                     'Retry Docker operations with sudo*' { 'y' }
                     'Local Windows build context*' { $script:context }
                     'Non-secret NAME=value build arguments*' { 'APP_VERSION=v2' }
-                    'Approve the displayed Quick Deploy*' { $script:steps.Add('confirm'); $script:confirmRun }
+                    'Apply Quick Deploy to *' { $script:steps.Add('confirm'); $script:confirmRun }
                     'Save deployment inputs*' { $script:saveChoice }
                     'New deployment profile name*' { $script:profileName }
                     default { '' }
@@ -1322,7 +1624,7 @@ Describe 'Quick Deploy orchestration' {
             }
             finally { Pop-Location }
             ($script:steps -join ',') | Should Match 'apply,verify,cleanup$'
-            ($script:messages -join ' ') | Should Match 'Deployment verified. Profile save failed'
+            ($script:messages -join ' ') | Should Match 'Profile save failed'
             [IO.File]::ReadAllText($script:profilePath) | Should Be 'invalid store'
             Assert-MockCalled Read-Host -Scope It -Times 1 -Exactly -ParameterFilter { $Prompt -like 'Save deployment inputs*' }
         }
@@ -1597,6 +1899,21 @@ Describe 'Quick Deploy SSH worker envelope' {
         ($frame -cmatch '\AxW{29000} [A-Za-z0-9+/=]+\n\z') | Should Be $true
         $command | Should Not Match 'W{10}|["\r\n]'
         $command.Length | Should BeLessThan 28000
+    }
+
+    It 'keeps live worker diagnostics on stderr and the result on the non-PTY stream' {
+        Mock Invoke-SSHCommand {
+            $inputPipe = [IO.MemoryStream]::new()
+            $outputPipe = [IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes('{"Published":true,"Status":"OK"}'))
+            & $StreamAction $inputPipe $outputPipe
+            [pscustomobject]@{ ExitCode = 0; StreamFailed = $false }
+        }
+        $result = Invoke-QuickDeployWorker selected @{ Action = 'apply'; ShowProgress = $true }
+        $result.Status | Should Be OK
+        $result.Published | Should Be $true
+        Assert-MockCalled Invoke-SSHCommand -Scope It -Times 1 -Exactly -ParameterFilter {
+            $NoRemoteTerminal -and $BatchMode -and $StreamAction
+        }
     }
 
     It 'opens one terminal while relaying inspection and verification over non-terminal SSH' {

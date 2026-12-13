@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import time
 import uuid
 
@@ -356,6 +357,7 @@ class Deployment:
             self.env['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin'
         self.env.update(LC_ALL='C', COMPOSE_DISABLE_ENV_FILE='1')
         self.published = False
+        self.compose_published = False
         self.locked = False
         self.runtime_model = None
         self.retained_pins = {}
@@ -435,6 +437,14 @@ class Deployment:
             raise Rejected('ComposeUnconfirmed')
         require(result.returncode == 0, code)
         return result.stdout
+
+    def progress(self, message):
+        if self.request.get('ShowProgress') is True:
+            # Console feedback must never change the deployment result.
+            try:
+                print(f'  {message}', file=sys.stderr, flush=True)
+            except OSError:
+                pass
 
     def compose(self, source, *args, **options):
         command = ('compose', '--env-file', '/dev/null', '--project-directory', str(self.directory),
@@ -918,6 +928,7 @@ class Deployment:
             require(self.identity() == identity and self.snapshot(allow_pending=not tracked) == current and
                     latest_marker == marker, 'RecoveryStateAmbiguous')
             review = digest(serialized([marker.decode('ascii') if marker else None, identity, current, checks, images]))
+            recorded_release = None
             if self.request.get('PendingReview') is not None:
                 require(review == self.request['PendingReview'], 'PendingReviewChanged')
                 self.published = True
@@ -927,12 +938,13 @@ class Deployment:
                 if tracked:
                     compatibility = current.get('Compatibility', current.get('Release', {}).get('Compatibility', 'initial'))
                     self.publish_verified(current, identity, checks, images, pins, compatibility)
+                    recorded_release = self.request['Token']
                 else:
                     self.record_release(current['Model'], identity, checks, images, pins)
                 if marker is not None:
                     self.pending.unlink()
             return dict(PendingReview=review, HadPendingMarker=marker is not None, ComposeSHA256=current['Model']['FileHash'],
-                        Services=[dict(Service=name, **item) for name, item in verified.items()])
+                        ReleaseId=recorded_release, Services=[dict(Service=name, **item) for name, item in verified.items()])
 
     def inspection(self, identity, model, previous, image_status):
         result = dict(Identity=identity, Model=model, Previous=previous, ImageStatus=image_status)
@@ -1258,10 +1270,12 @@ class Deployment:
             else:
                 os.replace(self.staged, self.active)
             self.published = True
+            self.compose_published = True
             # Feed the validated snapshot to privileged Compose so it cannot reopen a deploy-user-owned YAML file.
             source, options = ('-', {'data': apply_data}) if self.sudo_socket or self.retained_pins else (self.active, {})
             args = ('--no-build', '--pull', 'never') if self.request.get('ProjectServices') else (
                 '--no-deps', '--no-build', '--pull', 'never', self.service)
+            self.progress('Applying Docker Compose')
             if model.get('BindPlan'):
                 force = self.recreate_for_binds(previous, model)
                 if force:
@@ -1411,6 +1425,7 @@ class Deployment:
                 runtime = Deployment.running(self, initial[name], row, prior['ImageId'])
                 if name not in replaced:
                     require(runtime == prior, 'UnchangedContainerReplaced')
+                self.progress(f'Checking {name} health')
                 health = self.docker_health(initial[name], lambda: self.containers_by_service().get(name))
                 if spec.get('DockerHealthOnly') or spec.get('DockerHealthRequired'):
                     require(health == 'healthy', 'DockerHealthFailed')
@@ -1422,7 +1437,8 @@ class Deployment:
                     version = probe(spec['VersionPath'], spec['Port'], spec['VersionHash'])
                     require(version['Status'] == 'PASS', 'HttpVersionFailed')
                 verified[name] = runtime
-                results[name] = dict(**runtime, Health=http_health, Version=version, DockerHealth=health)
+                results[name] = dict(**runtime, Image=row.get('Image'), Health=http_health, Version=version,
+                                     DockerHealth=health)
             except Rejected as failure:
                 raise Rejected(str(failure), [name]) from None
         final = self.containers_by_service()
@@ -1775,6 +1791,7 @@ class Deployment:
                         except (OSError, ValueError, TypeError, KeyError):
                             reason = 'ReleaseMetadataUnavailable'
                     releases.append(dict(ReleaseId=release_id, Label=entry['Label'], DeployedAt=entry['DeployedAt'],
+                                         BackupId=entry.get('BackupId'),
                                          Active=release_id == active_id, Available=not reason, Reason=reason))
                 if active_id and not any(row['Active'] for row in releases):
                     stamp = (time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.active.stat().st_mtime))
@@ -1793,18 +1810,23 @@ class Deployment:
             runtime = deploy.pinned_config(archived, target['Model'], entry['Pins'])[1]
             rows = {row['Service']: row for row in deploy.service_rows(runtime)}
             containers = deploy.containers_by_service()
-            review = digest(serialized([identity, request['Token'], entry, current, pending,
+            review = digest(serialized([identity, self.project, str(self.directory), request['Token'], entry, current, pending,
                                         digest(marker) if marker is not None else None, completion_confirmed,
                                         deploy.recovery_runtime(containers)]))
-            result = dict(summary, Review=review, Selected=entry['Label'], ReleaseId=selected,
+            active_entry = next((item for item in entries if item['ReleaseId'] == active_id), {})
+            result = dict(summary, Project=self.project, Directory=str(self.directory),
+                          Review=review, Selected=entry['Label'], ReleaseId=selected, CurrentDeployedAt=active_entry.get('DeployedAt'),
                           DeployedAt=entry['DeployedAt'], SelectedBackupId=entry['BackupId'],
                           BackupId=request['Token'], Services=names, Images=entry['Images'],
                           CurrentImages={name: container['Image'] for name, container in containers.items()},
+                          CurrentImageReferences={row['Service']: row['Image'] for row in deploy.service_rows(current['Model'])},
+                          SelectedImageReferences={row['Service']: row['Image'] for row in deploy.service_rows(target['Model'])},
                           RestoreBinds=list(incoming['BindPlan']), PreserveVolumes=list(entry['VolumeState']))
             if request['Action'] != 'history_apply':
                 return result
             require(review == request['Review'], 'PendingReviewChanged')
             stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+            self.progress('Backing up current release')
             try:
                 deploy.archive_snapshot(request['Token'], current, data, stamp)
             except OSError:
@@ -1815,6 +1837,7 @@ class Deployment:
             if project_mode:
                 backup.verify_bind_backup(dict(BindPlan={source: dict(Action='Replace')
                                                          for source in current.get('BindState', {})}), current)
+            self.progress('Backup verified')
             latest_marker = self.file_bytes(self.pending) if os.path.lexists(self.pending) else None
             require(inspect_current() == current and latest_marker == marker and self.identity() == identity and
                     deploy.recovery_runtime(deploy.containers_by_service()) == deploy.recovery_runtime(containers),
@@ -1843,6 +1866,7 @@ class Deployment:
                 deploy.cleanup()
             except (OSError, Rejected):
                 result['StageCleanup'] = 'UNVERIFIED'
+                result['StagingPath'] = str(deploy.stage)
             return result
 
     def recovery_storage(self, previous, model, containers, restored=False):
@@ -1945,6 +1969,7 @@ class Deployment:
         if (self.stage / 'pending.json').exists():
             self.atomic_bytes(self.stage / 'compose-operation', b'not-started')
         self.recovery_started = True
+        self.progress('Applying rollback')
         for index, source in enumerate(replacements):
             target = self.directory / source
             if (recovery / source).is_dir():
@@ -2004,9 +2029,11 @@ class Deployment:
                 if not failed_services and not self.request.get('ProjectServices'):
                     failed_services = [self.service]
             if not failure:
-                return dict(Verification=checked, Rollback=rollback)
+                return dict(Verification=checked, Rollback=rollback, ComposePublished=self.compose_published,
+                            ReleaseId=self.request['Token'])
             result = dict(Verification=checked, Failure=failure, FailureStage=failure_stage,
-                          FailureServices=failed_services or names, Rollback=rollback)
+                          FailureServices=failed_services or names, Rollback=rollback,
+                          ComposePublished=self.compose_published)
             if not self.published:
                 if self.pending.exists() and self.file_bytes(self.pending) == self.request['Token'].encode('ascii'):
                     if previous.get('Pending'):
@@ -2021,6 +2048,7 @@ class Deployment:
                 elif policy['Status'] == 'READY':
                     self.recovery_started = False
                     try:
+                        self.progress('Preparing automatic rollback')
                         rollback.update(Status='VERIFIED', Reason=None, Runtime=self.recover(approved, names))
                     except (Rejected, OSError, ValueError, KeyError, TypeError, KeyboardInterrupt) as error:
                         rollback.update(Status='FAILED' if self.recovery_started else 'MANUAL REQUIRED',
@@ -2222,6 +2250,7 @@ class Deployment:
                 if result['Disposition'] == 'RESTORE':
                     result['Runtime'] = deploy.recover(approved, names)
                 else:
+                    self.progress('Recording the verified running release')
                     save()
                     self.pending.unlink()
                 result['Disposition'] = 'VERIFIED'
@@ -2231,6 +2260,7 @@ class Deployment:
                         deploy.cleanup()
                     except (OSError, Rejected):
                         result['StageCleanup'] = 'UNVERIFIED'
+                        result['StagingPath'] = str(deploy.stage)
             return result
 
     def verify_interrupted_rollback(self, identity, evidence):
@@ -2255,6 +2285,7 @@ class Deployment:
         if self.request['Action'] == 'pending_apply':
             require(self.request['Review'] == review, 'PendingReviewChanged')
             self.published = True
+            self.progress('Recording the verified running release')
             deploy.record_release(current['Model'], identity, entry['Checks'], entry['Images'], pins,
                                   entry.get('ReleaseId'), entry.get('Compatibility'))
             self.pending.unlink()
@@ -2288,6 +2319,7 @@ class Deployment:
             container = self.container()
             runtime_model = self.runtime_model or model
             runtime = self.running(container, runtime_model, model['ImageId'])
+            self.progress(f'Checking {self.service} health')
             docker_health = self.docker_health(container, self.container)
             health = probe(self.request['HealthPath'], model['Port'])
             version = None
@@ -2767,6 +2799,7 @@ class ProjectDeployment(Deployment):
                           prior.get('ImageId') == row['ImageId']):
                         require(prior == runtime, 'UnchangedContainerReplaced')
                     verified_runtime[name] = runtime
+                    self.progress(f'Checking {name} health')
                     result['DockerHealth'] = self.docker_health(container, lambda: (self.container() or {}).get(name))
                     if spec.get('DockerHealthOnly'):
                         require(result['DockerHealth'] == 'healthy', 'DockerHealthFailed')
@@ -2865,7 +2898,7 @@ def session_client(request):
         return dict(Status='SudoSessionLost', Published=None)
 
 
-def read_terminal(prompts):
+def read_terminal(prompts, wrap_approval=False):
     import termios
 
     try:
@@ -2878,6 +2911,14 @@ def read_terminal(prompts):
             try:
                 replies = []
                 for prompt, limit in prompts:
+                    if wrap_approval:
+                        try:
+                            width = os.get_terminal_size(fd).columns
+                        except OSError:
+                            width = 0
+                        if width >= 25 and len(prompt) >= width:
+                            prompt = (textwrap.fill(prompt.decode('ascii').rstrip(), width=width - 2,
+                                                    break_on_hyphens=False) + ' ').encode('ascii')
                     terminal.write(prompt)
                     if not select.select([terminal], [], [], 90)[0]:
                         terminal.write(b'\n')
@@ -2897,9 +2938,13 @@ def read_terminal(prompts):
         raise Rejected('OperatorCancelled')
 
 
-def confirm_on_terminal():
+def confirm_on_terminal(prompt, allow_details=False):
     try:
-        reply, = read_terminal([(b'Approve the displayed Quick Deploy and its remote writes? [y/n] ', 32)])
+        require(isinstance(prompt, str) and prompt.isascii() and prompt.isprintable() and prompt.endswith('?'),
+                'InvalidRequest')
+        reply, = read_terminal([((prompt + ' [y/N] ').encode('ascii'), 32)], wrap_approval=True)
+        if allow_details and reply.lower() == b'd':
+            return dict(Status='OK', Published=False, Approved=False, Details=True)
         return dict(Status='OK', Published=False, Approved=reply.lower() in (b'y', b'yes'))
     except Rejected as failure:
         return dict(Status=str(failure), Published=False)
@@ -2950,7 +2995,7 @@ def serve_session(baseline, bootstrap_listener=None):
                                 ('inspect', 'pending_inspect', 'history_projects', 'history_inspect', 'close')),
                                 'SudoSessionLost')
                         if request['Action'] == 'confirm':
-                            result = confirm_on_terminal()
+                            result = confirm_on_terminal(request.get('ConfirmPrompt'), request.get('ConfirmDetails') is True)
                         elif request['Action'] == 'build_inputs':
                             result = build_inputs_on_terminal()
                         elif request['Action'] == 'close':
