@@ -158,7 +158,20 @@ function Invoke-SSHStream {
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     # Keep terminal diagnostics and native authentication prompts visible.
-    $process = [Diagnostics.Process]::Start($start)
+    # .NET Framework can write the console encoding's preamble to the pipe at startup.
+    [Threading.Monitor]::Enter([Console])
+    try {
+        $inputEncoding = [Console]::InputEncoding
+        $hasPreamble = $inputEncoding.GetPreamble().Length -gt 0
+        try {
+            if ($hasPreamble) { [Console]::InputEncoding = [Text.UTF8Encoding]::new($false) }
+            $process = [Diagnostics.Process]::Start($start)
+        }
+        finally {
+            if ($hasPreamble) { [Console]::InputEncoding = $inputEncoding }
+        }
+    }
+    finally { [Threading.Monitor]::Exit([Console]) }
     try {
         $stdin = $process.StandardInput.BaseStream
         $stdout = $process.StandardOutput.BaseStream

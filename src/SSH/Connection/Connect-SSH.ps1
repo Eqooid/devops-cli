@@ -25,7 +25,7 @@ function Connect-SSH {
     # STEP 2: Find OpenSSH.
     $sshCommand = Get-Command ssh `
         -CommandType Application `
-        -ErrorAction Stop
+        -ErrorAction Stop | Select-Object -First 1
 
     # STEP 3: Check the SSH configuration.
     $configOutput = & $sshCommand.Source -G $Alias 2>&1

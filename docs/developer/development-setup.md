@@ -5,8 +5,9 @@
 ## Prerequisites
 
 Use Windows PowerShell 5.1, Windows OpenSSH `ssh`/`ssh-keygen`, and Pester 3.4.0.
-Git Bash is optional for the POSIX installer tests. The native recorder test uses
-the .NET Framework executable compiler through `Add-Type` in Windows PowerShell.
+The full Windows CI suite requires Git Bash for the POSIX installer fixtures.
+The native recorder tests use the .NET Framework executable compiler through
+`Add-Type` in Windows PowerShell.
 No package restore, third-party application dependency, or build step is needed.
 PowerShell 7 compatibility is intended where practical but has not been executed
 in this audit. The tests are not all portable to PowerShell 7/.NET or Linux.

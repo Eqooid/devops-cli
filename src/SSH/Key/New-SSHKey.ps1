@@ -29,7 +29,7 @@ function New-SSHKey {
     # STEP 1: Check whether ssh-keygen is installed.
     $keygen = Get-Command ssh-keygen `
         -CommandType Application `
-        -ErrorAction Stop
+        -ErrorAction Stop | Select-Object -First 1
 
     # STEP 2: Validate the target directory.
     if ([string]::IsNullOrWhiteSpace($SSHDirectory)) {

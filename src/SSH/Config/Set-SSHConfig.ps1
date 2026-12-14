@@ -253,7 +253,7 @@ function Set-SSHConfig {
 
         # Validate the candidate without connecting to a server.
         $ssh = (Get-Command ssh -CommandType Application `
-            -ErrorAction Stop).Source
+            -ErrorAction Stop | Select-Object -First 1).Source
 
         $output = & $ssh -F $tempPath -G $Alias 2>&1
 

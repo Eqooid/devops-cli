@@ -45,7 +45,7 @@ function Test-SSHKey {
     # STEP 3: Locate ssh-keygen.
     $keygen = Get-Command ssh-keygen `
         -CommandType Application `
-        -ErrorAction Stop
+        -ErrorAction Stop | Select-Object -First 1
 
     # STEP 4: Validate the public key fingerprint.
     $fingerprintOutput = & $keygen.Source `

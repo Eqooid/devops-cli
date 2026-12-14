@@ -22,7 +22,7 @@ function Get-SSHKey {
     # STEP 2: Find the ssh-keygen executable.
     $keygen = Get-Command ssh-keygen `
         -CommandType Application `
-        -ErrorAction Stop
+        -ErrorAction Stop | Select-Object -First 1
 
     # STEP 3: Find public key files.
     $publicKeys = Get-ChildItem `

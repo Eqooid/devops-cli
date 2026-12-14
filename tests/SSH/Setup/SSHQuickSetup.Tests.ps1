@@ -303,7 +303,13 @@ Describe 'Quick Setup CLI integration' {
         $start.RedirectStandardInput = $true
         $start.RedirectStandardOutput = $true
         $start.RedirectStandardError = $true
-        $process = [Diagnostics.Process]::Start($start)
+        $inputEncoding = [Console]::InputEncoding
+        try {
+            # Send the same input as a typed /cancel, without a writer preamble.
+            [Console]::InputEncoding = [Text.UTF8Encoding]::new($false)
+            $process = [Diagnostics.Process]::Start($start)
+        }
+        finally { [Console]::InputEncoding = $inputEncoding }
         try {
             $process.StandardInput.WriteLine('/cancel')
             $process.StandardInput.Close()

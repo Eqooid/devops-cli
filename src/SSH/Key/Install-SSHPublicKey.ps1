@@ -38,8 +38,8 @@ function Install-SSHPublicKey {
     }
     # Comments never need to cross the shell or SSH boundary.
     $publicKey = $Matches[1] + ' ' + $Matches[2]
-    $ssh = Get-Command ssh -CommandType Application -ErrorAction Stop
-    $keygen = Get-Command ssh-keygen -CommandType Application -ErrorAction Stop
+    $ssh = Get-Command ssh -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    $keygen = Get-Command ssh-keygen -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $diagnosticPath = [IO.Path]::GetTempFileName()
     $savedErrorActionPreference = $ErrorActionPreference
     try {

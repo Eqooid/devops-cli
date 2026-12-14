@@ -165,7 +165,7 @@ function Remove-SSHConfig {
 
         # STEP 11: Validate the remaining configuration.
         $ssh = (Get-Command ssh -CommandType Application `
-            -ErrorAction Stop).Source
+            -ErrorAction Stop | Select-Object -First 1).Source
 
         $output = & $ssh -F $tempPath -G $Alias 2>&1
 

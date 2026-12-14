@@ -105,7 +105,7 @@ systemctl show "$service_name" \
     Write-DevOpsHostLine "Ubuntu may request your sudo password." -Color Yellow
     Write-DevOpsHostLine ''
 
-    $ssh = Get-Command ssh -CommandType Application -ErrorAction Stop
+    $ssh = Get-Command ssh -CommandType Application -ErrorAction Stop | Select-Object -First 1
     # The menu captures this function's output, hiding PTY password prompts with & ssh.
     # Inherit console handles even inside $result = Invoke-RemoteServiceAction.
     # Start-Process joins ArgumentList on PS 5.1, so quote the remote command for Windows argv.

@@ -150,11 +150,11 @@ Describe 'Programmatic remote file transfer' {
 }
 
 Describe 'Binary SSH process boundary' {
-    It 'preserves raw pipe bytes and reports the exact child exit code with stderr present' {
+    It 'preserves raw pipe bytes with a BOM-emitting console and reports the child exit code' {
         $recorder = @'
 $sourcePipe = [Console]::OpenStandardInput()
 $destinationPipe = [Console]::OpenStandardOutput()
-for ($i = 0; $i -lt 6; $i++) { $destinationPipe.WriteByte([byte]$sourcePipe.ReadByte()) }
+$sourcePipe.CopyTo($destinationPipe)
 $destinationPipe.Flush()
 [Console]::Error.WriteLine('fixture diagnostic')
 exit 29
@@ -162,18 +162,24 @@ exit 29
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($recorder))
         $received = [IO.MemoryStream]::new()
         $bytes = [byte[]](0, 13, 10, 128, 255, 26)
+        $originalConsoleEncoding = [Console]::InputEncoding
         try {
+            [Console]::InputEncoding = [Text.UTF8Encoding]::new($true)
             $native = Invoke-SSHStream -Executable (Join-Path $PSHOME 'powershell.exe') -Arguments @('-NoProfile', '-EncodedCommand', $encoded) -Action {
                 param($stdin, $stdout)
                 $stdin.Write($bytes, 0, $bytes.Length)
-                $stdin.Flush()
-                Copy-TransferBytes $stdout $received $bytes.Length
+                $stdin.Dispose()
+                $stdout.CopyTo($received)
             }
             $native.ExitCode | Should Be 29
             $native.StreamFailed | Should Be $false
             ($received.ToArray() -join ',') | Should Be ($bytes -join ',')
+            ([Console]::InputEncoding.GetPreamble() -join ',') | Should Be '239,187,191'
         }
-        finally { $received.Dispose() }
+        finally {
+            [Console]::InputEncoding = $originalConsoleEncoding
+            $received.Dispose()
+        }
     }
 }
 

@@ -64,7 +64,16 @@ public class SSHInstallProbe {
         { Install-SSHPublicKey -Alias "work`n" -PublicKeyPath $pub } | Should Throw
         Test-Path ($script:probePath + '.args') | Should Be $false
     }
-    It 'returns a structured success and passes exactly the alias and one intact command' {
+    It 'uses the first PATH matches and passes the alias and one intact command' {
+        $script:probeKeygen = (Get-Command ssh-keygen -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        Mock Get-Command {
+            [pscustomobject]@{ Source = $script:probeKeygen }
+            [pscustomobject]@{ Source = 'another-ssh-keygen.exe' }
+        } -ParameterFilter { $Name -eq 'ssh-keygen' }
+        Mock Get-Command {
+            [pscustomobject]@{ Source = $script:probePath }
+            [pscustomobject]@{ Source = 'another-ssh.exe' }
+        } -ParameterFilter { $Name -eq 'ssh' }
         $result = Install-SSHPublicKey -Alias work -PublicKeyPath $pub
         $result.Status | Should Be INSTALLED
         $result.Success | Should Be $true

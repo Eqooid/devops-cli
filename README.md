@@ -129,7 +129,8 @@ T25 Quick Deploy has fixture coverage. See [T25 verification](docs/T25-QUICK-DEP
 
 From the checkout root, run the same isolated Windows suites as CI. The
 Windows job uses PowerShell 5.1, Pester 3.4.0, Python 3.12 with PyYAML 6.0.3,
-and Docker Compose v2.
+and Docker Compose v2. The Windows suites also use OpenSSH on `PATH` and Git
+Bash from the standard Git for Windows installation.
 
 ```powershell
 Get-Module -ListAvailable Pester | Where-Object Version -eq '3.4.0'

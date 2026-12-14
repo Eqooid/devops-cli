@@ -13,7 +13,7 @@ function Read-SSHQuickSetupValue {
 
 function Invoke-SSHQuickSetupClient {
     param([string[]]$Arguments, [switch]$Capture)
-    $ssh = Get-Command ssh -CommandType Application -ErrorAction Stop
+    $ssh = Get-Command ssh -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $savedPreference = $ErrorActionPreference
     try {
         # Keep native diagnostics visible without PS 5.1 terminating before exit inspection.

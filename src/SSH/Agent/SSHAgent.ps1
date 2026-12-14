@@ -23,8 +23,8 @@ function Get-SSHAgentStatus {
     [CmdletBinding()]
     param()
     $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
-    $ssh = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue
-    $add = Get-Command ssh-add -CommandType Application -ErrorAction SilentlyContinue
+    $ssh = Get-Command ssh -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $add = Get-Command ssh-add -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $service = $null
     if ($windows) { $service = Get-Service -Name ssh-agent -ErrorAction SilentlyContinue }
     $startup = $null
@@ -148,7 +148,7 @@ function Resolve-SSHAgentTarget {
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory = $true)][ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_.-]*\z')][string]$HostAlias)
-    $ssh = Get-Command ssh -CommandType Application -ErrorAction Stop
+    $ssh = Get-Command ssh -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $query = Invoke-SSHAgentQuery $ssh.Source @('-G', $HostAlias)
     if ($query.ExitCode -ne 0) { throw 'Unable to resolve effective SSH configuration.' }
     $settings = @{}
@@ -192,7 +192,7 @@ function Resolve-SSHAgentTarget {
 
 function Get-SSHIdentityFingerprint {
     param([Parameter(Mandatory = $true)][string]$Path)
-    $keygen = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue
+    $keygen = Get-Command ssh-keygen -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $keygen -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
     # -l reads public metadata; it does not decrypt or capture a passphrase.
     $query = Invoke-SSHAgentQuery $keygen.Source @('-l', '-E', 'sha256', '-f', $Path)
@@ -223,7 +223,7 @@ function Add-SSHAgentIdentity {
     $resolved = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath
     if (-not (Test-Path -LiteralPath $resolved -PathType Leaf) -or [IO.Path]::GetExtension($resolved) -ieq '.pub') { throw 'Select a private key file.' }
     if (Test-SSHAgentIdentity $resolved) { return $true }
-    $add = Get-Command ssh-add -CommandType Application -ErrorAction Stop
+    $add = Get-Command ssh-add -CommandType Application -ErrorAction Stop | Select-Object -First 1
     # Inherit the console even when the Boolean return value is captured by a caller.
     $process = Start-Process -FilePath $add.Source -ArgumentList @('"' + $resolved + '"') -NoNewWindow -Wait -PassThru -ErrorAction Stop
     try { $success = $process.ExitCode -eq 0 }
@@ -238,7 +238,7 @@ function Remove-SSHAgentIdentity {
     $fingerprint = Get-SSHIdentityFingerprint $resolved
     if (-not $fingerprint) { throw 'Cannot identify this key reliably. Select its public key file.' }
     if ((Read-Host "Remove only identity $fingerprint from SSH Agent? [Y/N]") -notmatch '\A(?i:y|yes)\z') { return $false }
-    $add = Get-Command ssh-add -CommandType Application -ErrorAction Stop
+    $add = Get-Command ssh-add -CommandType Application -ErrorAction Stop | Select-Object -First 1
     $query = Invoke-SSHAgentQuery $add.Source @('-d', $resolved)
     return ($query.ExitCode -eq 0 -and -not (Test-SSHAgentIdentity $resolved))
 }
