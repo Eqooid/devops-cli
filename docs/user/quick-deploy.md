@@ -3,12 +3,16 @@
 From the main menu, open **16 → Deployment Management → 3 → Quick Deploy**
 and choose **Enter Deployment Details** to select a saved Ubuntu SSH alias and
 enter a deployment configuration. Choose **Use Saved Profile** to start from
-previously saved deployment inputs. Keep the target directory, project
-name and existing service names when selecting the next release. An update that
+previously saved deployment inputs. Quick Deploy manages one Compose project
+on one Ubuntu server at a time. Keep the target directory, project name and
+existing service names when selecting the next release. An update that
 reuses the current host port keeps the current published IPv4 address. A
-different port must be free. The selected account needs access to the local Docker
-socket and Docker Compose tooling. Quick Deploy reuses a verified cached image,
-builds from a configured context, or pulls a missing registry image on Ubuntu.
+different port must be free. Ubuntu needs `python3`, Docker Engine with Compose
+v2, and access to the local Docker socket through the selected SSH account or
+the approved sudo flow. The account also needs permission to write to the
+deployment directory and its private staging and backup locations. Quick Deploy
+reuses a verified cached image, builds from a configured context, or pulls a
+missing registry image on Ubuntu. [Run the deployment](#run-the-deployment)
 
 ## Save and reuse deployment profiles
 
@@ -149,12 +153,11 @@ volumes:
   that adds this setting can recreate services that consume those volumes.
   External volumes, custom names, drivers, driver options,
   anonymous volumes and volume topology changes require a separate workflow.
-- **Update backups.** The backup contains the previous active `compose.yaml`
-  in the T23b archive and the old bind files and trees being replaced in `binds/`
-  under the same backup ID. Quick Deploy independently compares both with the
-  reviewed previous state before applying changes. Named-volume contents are
-  outside Quick Deploy backup and restore. Backup Management verifies its
-  Compose archive. Quick Deploy verifies the supplemental `binds/` tree.
+- **Backups and persistent data.** After approval and before applying an
+  update, Quick Deploy verifies a backup of the previous active Compose file
+  and the old bytes of bind inputs being replaced. Named volumes stay in place.
+  For the archive contents and separate PostgreSQL procedure, see
+  [backup and recovery](backup-recovery.md#quick-deploy-backups-and-database-recovery).
 
 ## Deploy several services together
 
@@ -210,15 +213,13 @@ this plan makes and verifies the usual update backup and deploys the fix
 through normal readiness checks. Automatic rollback is unavailable for that
 run. The other preflight and data-compatibility gates still apply.
 
-An update backup contains the verified previous Compose archive and any
-replaced bind files or directories in `binds/`. Before apply, Quick Deploy
-writes `recovery.json` with the
-target identity, old running image IDs and service state, named-volume
-identities and attachments, and recorded verification criteria. Keep the
-backup private. Recovery uses the old image IDs directly with builds and pulls
-disabled. It restores the old file bytes and recreates only affected services,
-including consumers of replaced bind content. Existing named volumes keep
-their contents and identity. Recreated mounts use `nocopy` for reused volumes.
+Before apply, Quick Deploy records the information used for automatic recovery
+in `recovery.json`, including the target, old image IDs and service state,
+volume identities and attachments, and saved checks. Recovery uses the old
+image IDs with builds and pulls disabled. It restores the old file bytes and
+recreates affected services, including consumers of replaced bind content.
+Existing named volumes keep their contents and identity. Recreated mounts use
+`nocopy` for reused volumes.
 
 The report keeps the update failure and rollback result separate. `VERIFIED`
 means the previous Compose bytes, affected image IDs, mounts and required
@@ -254,18 +255,26 @@ criteria before resolving the retained pending marker.
 
 ## Roll back to a selected release
 
-Open **Deployment Management → Rollback Deployment**. Select the saved SSH
-server, managed Compose project and release. Release history shows the image
-references, UTC deployment time, availability and current release. Older
-records can show **Time unknown** when their deployment time was never saved.
-Releases with the same label keep separate IDs. The list shows abbreviated IDs.
-Enter **d** at the approval prompt to see the full ID in the review details.
-Use **Up/Down** and **Enter**, or a displayed number, to select a visible
-release. **Left/Right** changes pages and **Page X of Y** shows your position in
-history. Press **V** for **Verify Current Deployment** when the footer shows
-that action. Press **Esc** or **0** to go back. Open an unavailable entry to
-read its reason.
-Selecting a release opens the plan. Approve the plan separately to apply it.
+You can select an older verified release while the current deployment is
+healthy. Use the same menu to recover a project after an interruption once
+the active operation has finished.
+
+1. Open **16 — Deployment Management → 5 — Rollback Deployment**. Select
+   the saved Ubuntu SSH alias and managed Compose project. Check the target
+   directory, especially if the same Compose project name appears elsewhere.
+2. Select an **Available** historical release. Compare the release ID, image
+   references, UTC deployment time, and the current-release indicator. Older
+   entries can show **Time unknown** and labels can repeat. Use **Left/Right**
+   to page and **Up/Down** and **Enter** or a displayed number to select.
+   Open an unavailable entry to read why it is blocked.
+3. Review the server, project, directory, selected release, affected services,
+   exact images, bind inputs to restore, and named volumes to preserve. Enter
+   `d` at the approval prompt for details such as the full release ID. Enter
+   `y` to apply, or decline to leave the deployment in place.
+4. Check the rollback result and the saved health and version checks. Once
+   verified, use normal Quick Deploy to apply a corrected release.
+
+### Rollback eligibility
 
 Verified releases are indexed on Ubuntu under
 `$HOME/.devops-quick-history`, with Compose archives and bind copies under
@@ -277,23 +286,32 @@ to a verified release and its required Compose and bind files are intact.
 Backups without enough evidence for the selected project appear unavailable
 when they can be linked to it.
 
-The plan shows the current and selected releases, exact images, services
-to recreate, bind sources to restore and named volumes to preserve.
-Quick Deploy rechecks the selection and backs up and verifies the current
-Compose file and bind sources before restoring. It verifies the restored
-configuration, image IDs, volume attachments and the selected release’s
-recorded health and version checks. It then records that release as active.
-Use normal Quick Deploy to apply a corrected release after rollback.
+After approval, Quick Deploy rechecks the selection and verifies a backup of
+the current Compose file and all its managed bind inputs. It
+then verifies the restored configuration, exact images, mounts and the selected
+release’s recorded checks before recording that release as active.
 
-Rollback requires matching service, bind-source and named-volume topology,
-verified volume identities, complete archive files and locally available
-exact images. Writable persistent mounts and deployment history across a
-declared migration or manual-recovery boundary block selectable rollback.
-Declare a release that can migrate persistent data by choosing manual
-recovery when you deploy it. Rollback preserves named-volume contents.
+Rollback requires an intact Compose archive and archived bind files, exact
+image IDs still on the target daemon, compatible service, bind-source and
+named-volume topology, and matching volume identities and attachments.
+The worker also checks target identity, fixed container names and port
+availability. Writable named-volume mounts and a different migration or
+manual-recovery boundary make a release ineligible. Choose manual recovery
+when deploying a release that may migrate persistent data. Application
+rollback leaves volume contents at their current state. Use the
+[database recovery procedure](backup-recovery.md#postgresql-logical-backup-and-restore)
+when recovering database contents.
 
-An interrupted CLI or SSH session can leave Compose running on Ubuntu. The
-project lock blocks deploy and rollback while a tracked operation holds it.
+### Recover after an interruption
+
+An interrupted CLI or SSH session can leave Compose running on Ubuntu. When
+the result is unknown or the deployment is blocked by a pending operation,
+use **Recheck** when offered. It inspects the same target and reports the
+pending status and available evidence. Inspection leaves containers, files,
+and the pending marker in place. If the project is busy (`DeploymentBusy`),
+wait for the tracked Compose operation to finish, then recheck. Leave Compose
+and the pending marker alone while the operation holds the project lock.
+
 Once that lock is free, open **Deployment Management → Rollback Deployment**
 to select a verified release even if the earlier pending marker has no usable
 completion receipt. The plan shows that uncertainty and the observed image IDs.
@@ -302,12 +320,14 @@ and bind sources, replaces the pending marker, and retains the earlier staging
 files. You can select the active release while an operation is pending if its
 archive and exact images are available and the project can be safely inspected.
 
-Quick Deploy and **Verify Current Deployment** still require a completion
-receipt before accepting an earlier operation. Use **Verify Current Deployment**
-to run the saved checks on an applied release without recreating it. After an
-inspectable unhealthy deployment with confirmed completion, either roll back
-or use Quick Deploy for a fix. If the worker cannot verify project identity,
-storage compatibility, or the selected archive, the menu reports that blocker.
+Press **V** for **Verify Current Deployment** when the rollback history footer
+offers it. This reruns saved checks on an applied release without recreating
+containers. Quick Deploy and this verification action require a completion
+receipt for a pending operation. After confirmed completion with an
+inspectable unhealthy deployment, select an eligible rollback or use Quick
+Deploy for a corrected release. If the worker cannot verify project identity,
+storage compatibility, or the selected archive, resolve the reported blocker
+before making changes.
 
 ## Build an image on Ubuntu
 
@@ -415,8 +435,8 @@ See the [T25 task and live acceptance steps](../T25-QUICK-DEPLOY.md).
    `quick-deploy-demo`.
 3. Select `compose-v2.yaml` from the demo folder. Verify the inferred image
    `quick-deploy-demo:v2` and enter the expected version response `v2`. For the
-   build path, start with healthy v1 at `/home/vboxuser/quick-deploy-demo`
-   and the v2 tag absent. Select the local demo directory, its `Dockerfile`
+   build path, start with healthy v1 in your disposable Ubuntu deployment
+   directory and the v2 tag absent. Select the local demo directory, its `Dockerfile`
    and `APP_VERSION=v2`.
 4. Confirm the displayed **Update** with **PENDING BUILD**. Check that the CLI
    uploads the filtered context, builds and independently verifies the image,

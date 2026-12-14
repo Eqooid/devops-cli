@@ -70,7 +70,7 @@ those fields, or no value to cancel. After approval, the worker verifies the
 archive hash and checks the built tag against the builder's digest evidence.
 The result reports the image action, approved image ID, stage and build staging
 cleanup alongside the backup and probe results.
-[Quick Deploy plan example](../T25-QUICK-DEPLOY.md#integration) ·
+[Quick Deploy plan example](../T25-QUICK-DEPLOY.md#single-service-integration) ·
 [Build settings](../user/quick-deploy.md#build-an-image-on-ubuntu)
 
 ## Invoke-RemoteFileTransfer

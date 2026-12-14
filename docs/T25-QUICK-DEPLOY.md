@@ -157,8 +157,9 @@ bind inputs, including an empty directory. The storage fixture kept the same
 volume identity and read the persisted test value after replacing the app
 container. This ran the Ubuntu worker and T23b against real Docker. A separate
 check promoted a Windows-generated archive in Ubuntu and verified file,
-directory and deployment paths containing spaces. A live Windows-to-Ubuntu
-SSH menu run and an interactive sudo run for T25d remain pending.
+directory and deployment paths containing spaces. This run covered the worker
+and archive transfer. See [release verification](developer/testing.md#v100-release-verification)
+for later menu runs and remaining acceptance gaps.
 
 **Empty-volume follow-up, 2026-12-08.** The disposable Ubuntu Docker fixture
 confirmed the v2 image contained the seed file, the app container was replaced,
@@ -196,10 +197,12 @@ the saved project identity and the required update backup. Ubuntu worker
 fixtures checked the previous archive bytes, blocked replacement on mismatch
 or image drift, and rejected replacement of an unchanged container.
 
-Live two-service acceptance is pending. The local Windows Docker daemon was
-unavailable and the local Ubuntu WSL distribution had no usable Docker daemon.
-There are no live container IDs, image IDs, HTTP responses or backup ID for
-this fixture. Steps 1–4 above remain for a disposable SSH-accessible target.
+This run used fixtures because neither local environment had a usable Docker
+daemon. The owner later confirmed deployment verification in the
+[T25c implementation record](https://github.com/Eqooid/devops-cli/commit/3d714dd).
+The [T26 live run](developer/testing.md#t26-post-deployment-verification-and-recovery)
+records the container and image IDs, HTTP results, and backup from a
+two-service deployment followed by an unhealthy update and automatic rollback.
 
 ## Interactive Docker sudo retry
 

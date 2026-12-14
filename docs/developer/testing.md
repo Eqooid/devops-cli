@@ -1,5 +1,28 @@
 # Testing
 
+## v1.0.0 release verification
+
+The candidate checkout is `91b8a0a1f8015060d7e66c1ac1530811bd0fc010`.
+The GitHub Actions run metadata reports that exact head SHA on `main`.
+Both jobs passed on 2026-12-14. [GitHub Actions run 49182133637](https://github.com/Eqooid/devops-cli/actions/runs/49182133637)
+
+| Evidence | Verified or reported scope |
+| --- | --- |
+| Hosted Windows job | 427 Pester tests passed across 22 isolated suites, with zero skips in those suites. [Windows job](https://github.com/Eqooid/devops-cli/actions/runs/49182133637/job/151297297937) |
+| Hosted Ubuntu job | 123 Python worker tests passed and five were skipped. Both Bash fixtures and all three Compose parser checks passed. [Ubuntu job](https://github.com/Eqooid/devops-cli/actions/runs/49182133637/job/151297297564) |
+| Owner's final live smoke test | The project owner reported completing the final Quick Deploy smoke test. The tested SHA, operator log, and individual scenarios were unavailable for review. |
+| Earlier live application deployment | A healthy first deploy and healthy update, menu rollback after an interrupted update, and deployment of a corrected release were verified on disposable Ubuntu Docker. The T26 and T26a records below document the scripted Windows SSH menu runs, the active-lock and missing-receipt cases, and the separate automatic rollback after HTTP 503. [T26](#t26-post-deployment-verification-and-recovery) · [T26a](#t26a-selectable-deployment-rollback) |
+| PostgreSQL volume persistence | On disposable Ubuntu Docker, an API update using the same PostgreSQL volume preserved the test row and volume identity. The unchanged peer kept its container ID. [T25d worker run](#t25d-compose-storage) |
+| PostgreSQL logical restore | In a separate local check recorded in `26e3c17`, an operator restored one database from a logical dump into an isolated database on a fresh volume. [Operator procedure](../user/backup-recovery.md#postgresql-logical-backup-and-restore) · [Commit record](https://github.com/Eqooid/devops-cli/commit/26e3c1781604eec428e3446a975600abd0b7b4b4) |
+
+The hosted Ubuntu skips were the live bind/volume and selectable rollback
+fixtures, two Windows-only Compose tests, and the native Docker CLI fixture
+that requires opt-in and loopback. The hosted workflow excludes live SSH
+acceptance and PostgreSQL restore. Interactive SSH sudo for deployment and
+rollback remains fixture-covered with live acceptance pending in the task
+records. The final smoke report does not establish that path. PowerShell 7
+and Linux clients remain unverified support targets.
+
 ## GitHub Actions CI
 
 [CI](../../.github/workflows/ci.yml) runs on pull requests targeting `main`
@@ -8,8 +31,7 @@ repository access.
 
 - **Windows — PowerShell tests** uses Windows PowerShell 5.1 and the
   runner's inbox Pester 3.4.0. The step **Run isolated Pester suites** calls
-  `tests/Invoke-CIPester.ps1`. Run it from the repository root as shown in the
-  [README](../../README.md#tests-and-project-status). It runs
+  `tests/Invoke-CIPester.ps1`. See the local command below. The runner invokes
   `Invoke-Pester -Script $suite -PassThru` in a fresh process for each required
   file. A missing file, zero discovered tests, or any
   result other than passed fails the job. The list includes menu
@@ -31,6 +53,18 @@ The Windows job excludes three files with documented baseline failures.
 `tests/Common/Structure.Tests.ps1` expects help for the removed
 `Test-SSHClient` function. `tests/SSH/SSH.Tests.ps1` and
 `tests/SSH/RemoteInstall.Tests.ps1` still import deleted scripts.
+
+From the checkout root in Windows PowerShell 5.1, use Pester 3.4.0,
+Python 3.12 with PyYAML 6.0.3, and Docker Compose v2 to match CI. The
+Windows suites also use OpenSSH on `PATH` and Git Bash from Git for Windows.
+
+```powershell
+Get-Module -ListAvailable Pester | Where-Object Version -eq '3.4.0'
+python --version
+python -m pip install PyYAML==6.0.3
+docker compose version
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\Invoke-CIPester.ps1
+```
 
 ### Manual and opt-in checks
 
@@ -869,12 +903,15 @@ the project owner confirmed manual acceptance on Ubuntu. T16 is
 
 ## T15b verification (2026-11-28)
 
-**IMPLEMENTED — PENDING MANUAL ACCEPTANCE**. Windows PowerShell 5.1.26100.9818,
+At the time of this run, manual acceptance was pending. The project owner
+subsequently accepted SSH Agent Management. [Roadmap](../ROADMAP.md)
+
+Windows PowerShell 5.1.26100.9818,
 Pester 3.4.0: agent unit tests 47/0, authentication integration 18/0, menu 17/0,
 Quick Setup 32/0, config 14/0, key 19/0, installer 25/0, T15 service 11/0
 (passed/failed; all zero skipped). The 183 isolated passing assertions include
-new T14 collector output fixtures. Real passphrase/UAC/Ubuntu acceptance remains
-pending. No real service or identity was changed.
+new T14 collector output fixtures. These suites use fixtures for passphrase,
+UAC, and Ubuntu checks.
 
 Whole-repo invocation remains broken: 6 passed / 14 failed after nested discovery
 corrupts Pester state. An untouched HEAD archive reproduces 6 passed / 12 failed
